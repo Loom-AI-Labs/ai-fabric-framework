@@ -75,6 +75,15 @@ rejection follows the existing semantic confirmation lifecycle; it does not
 silently resume an abandoned multi-step goal or bypass required business input.
 Writes whose declared policy needs no confirmation may execute normally.
 
+From 0.8.73, successful active-conversation workflow outcomes also enter the
+normal conversation recorder after early pipeline termination. Approved internal
+action references are retained for later natural follow-ups through the same
+owner- and control-epoch-checked state path. A metadata flag cannot enable this
+without the trusted conversational workflow binding. Explicit non-persistence
+and terminated errors remain unchanged. If state persistence fails after an
+executed write, its actual outcome and receipt remain available with
+`conversationStatePersistenceFailed: true`; this does not authorize a replay.
+
 This is explicitly active-request assistance, with a request-local checkpoint
 journal and operation identities. It is not background execution or recovery
 after transport/process loss. Durable goal hosts remain separate and unchanged;

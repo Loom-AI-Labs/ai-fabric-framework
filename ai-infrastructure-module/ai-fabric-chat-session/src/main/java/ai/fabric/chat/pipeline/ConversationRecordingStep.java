@@ -163,6 +163,18 @@ public class ConversationRecordingStep implements PipelineStep {
             }
         } catch (Exception ex) {
             log.warn("Failed to persist conversation state conversationId={}: {}", conversationId, ex.getMessage());
+            if (isSuccessfulConversationalWorkflow(context)
+                && context.getIntentResult().getType() == OrchestrationResultType.ACTION_EXECUTED) {
+                // Recording failure cannot undo an executed write or discard its real receipt.
+                OrchestrationResult result = context.getIntentResult();
+                Map<String, Object> metadata = new LinkedHashMap<>();
+                if (result.getMetadata() != null) {
+                    metadata.putAll(result.getMetadata());
+                }
+                metadata.put("conversationStatePersistenceFailed", true);
+                OrchestrationResult preserved = result.toBuilder().metadata(metadata).build();
+                return context.toBuilder().intentResult(preserved).earlyTerminationResult(preserved).build();
+            }
             if (context.getOrchestrationRequest() != null
                 && context.getOrchestrationRequest().conversationStateBinding() != null) {
                 return context.terminate(OrchestrationResult.builder()
@@ -483,7 +495,9 @@ public class ConversationRecordingStep implements PipelineStep {
             if (direct != null) {
                 actionResults.add(direct);
             }
-        } else if (result.getType() == OrchestrationResultType.INFORMATION_PROVIDED
+        }
+        if ((result.getType() == OrchestrationResultType.INFORMATION_PROVIDED
+                || result.getType() == OrchestrationResultType.ACTION_EXECUTED)
             && result.getInternalPinnedTargets() != null
             && !result.getInternalPinnedTargets().isEmpty()) {
             actionResults.add(ActionResult.builder()
@@ -569,12 +583,24 @@ public class ConversationRecordingStep implements PipelineStep {
             return false;
         }
         OrchestrationResult result = context.getEarlyTerminationResult();
-        return result.getType() == OrchestrationResultType.CLARIFICATION_REQUIRED
+        return isSuccessfulConversationalWorkflow(context)
+            || result.getType() == OrchestrationResultType.CLARIFICATION_REQUIRED
             || (result.getType() == OrchestrationResultType.INFORMATION_PROVIDED
                 && result.isSuccess()
                 && ((result.getData() != null && Boolean.TRUE.equals(result.getData().get("actionDraftCancelled")))
                     || (result.getMetadata() != null
                         && "AVAILABLE_CONTEXT_RECOVERY".equals(result.getMetadata().get("answerSource")))));
+    }
+
+    private boolean isSuccessfulConversationalWorkflow(PipelineContext context) {
+        OrchestrationResult result = context.getIntentResult();
+        var orchestration = context.getOrchestrationContext();
+        var workflow = orchestration == null ? null : orchestration.getWorkflowExecution();
+        return workflow != null && workflow.authority().continueWithinRequest()
+            && workflow.authority().conversationalConfirmation()
+            && result != null && result.isSuccess()
+            && (result.getType() == OrchestrationResultType.INFORMATION_PROVIDED
+                || result.getType() == OrchestrationResultType.ACTION_EXECUTED);
     }
 
     private String sanitizedMessage(PipelineContext context) {
