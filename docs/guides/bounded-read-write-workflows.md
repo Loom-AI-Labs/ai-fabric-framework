@@ -115,3 +115,11 @@ with visible findings; completion checks never dispatch effects automatically.
 Existing hosts return no finding by default. Ordinary chat and read-only flows
 remain unchanged. Schema repair also receives a bounded decision-contract detail
 without provider exception bodies or raw invalid model output.
+
+The planner requests provider-native JSON-object output through the existing
+provider-neutral hints. Its dynamic action-parameter maps remain framework
+validated, not constrained to a lossy strict provider schema. Multiple malformed
+decisions can be repaired within the configured correction/no-progress/call
+limits. A malformed reply after an executed write retains the receipt and lets
+the model decide its next step; narration failure never replays that write.
+Internal repair instructions remain diagnostic findings, not customer speech.

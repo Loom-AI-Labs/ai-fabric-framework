@@ -167,8 +167,11 @@ public class BoundedWorkflowStep implements PipelineStep {
                 .caller(attempt -> core.generateContent(AIGenerationRequest.builder()
                     .entityId(checkpoint.workId()).entityType("workflow").generationType("bounded_workflow")
                     .systemPrompt(SpecialistPromptInstructionSupport.appendToSystemPrompt(
-                        renderer.render(prompts.resolve("orchestration/workflow", "system").template(), Map.of()), orchestration) + delegatedInstructions)
+                        renderer.render(prompts.resolve("orchestration/workflow", "system").template(), Map.of()), orchestration) + delegatedInstructions
+                        + "\nWORKFLOW DECISION OUTPUT CONTRACT\nReturn exactly one JSON object, not plain-text narration or a tool call in prose. "
+                        + "Put any customer-facing explanation inside message. Select the next action or terminal decision yourself from the authorized catalogue and observations.")
                     .prompt(encodedInput)
+                    .parameters(StructuredJsonProviderHints.jsonObjectResponseParameters())
                     .inputParts(authority.conversationalConfirmation() ? orchestration.getTransientInputParts() : List.of())
                     .transientInputPolicy(authority.conversationalConfirmation() && orchestration.getTransientInputParts() != null
                         && !orchestration.getTransientInputParts().isEmpty() ? ai.fabric.dto.TransientInputPolicy.providerFileUrlDefaults() : null)
@@ -239,8 +242,13 @@ public class BoundedWorkflowStep implements PipelineStep {
             type = OrchestrationResultType.ACTION_EXECUTED;
         var responseData = new LinkedHashMap<String, Object>(authority.responseData(result));
         responseData.put("workflow", data);
+        String customerMessage = switch (result.state()) {
+            case COMPLETE, NEEDS_INPUT, UNSUPPORTED, CONFIRMATION_REQUIRED -> result.message();
+            // Repair instructions remain diagnostics, never a model-authored customer answer.
+            default -> null;
+        };
         var response = OrchestrationResult.builder().type(type).success(result.state() == WorkflowCheckpoint.State.COMPLETE)
-            .message(result.message()).data(responseData).errorCode(result.stopCode())
+            .message(customerMessage).data(responseData).errorCode(result.stopCode())
             .internalPinnedTargets(List.copyOf(pinnedTargets.values())).build();
         if (authority.conversationalConfirmation() && result.state() == WorkflowCheckpoint.State.NEEDS_INPUT
             && (result.message() == null || result.message().isBlank()) && !result.questions().isEmpty())

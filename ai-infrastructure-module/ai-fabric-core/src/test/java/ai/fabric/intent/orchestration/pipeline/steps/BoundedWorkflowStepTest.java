@@ -68,6 +68,7 @@ class BoundedWorkflowStepTest {
             WorkflowModelCallScope.beforeModelCall();
             var input = (AIGenerationRequest) call.getArgument(0);
             assertThat(input.getSystemPrompt()).contains("Trusted workflow instructions");
+            assertThat(StructuredJsonProviderHints.responseFormatType(input.getParameters())).isEqualTo("json_object");
             return AIGenerationResponse.builder().content(replies.remove()).build();
         });
         step = new BoundedWorkflowStep(registry, core, new DefaultStructuredJsonCallExecutor(new StructuredJsonExtractor(), mapper),
@@ -113,6 +114,49 @@ class BoundedWorkflowStepTest {
         verify(core, times(2)).generateContent(requests.capture(), any());
         assertThat(requests.getAllValues().get(1).getPrompt()).contains("previousFindingDetail", "questions are strings, not objects");
         verify(writer, never()).executeAction(anyMap(), any());
+    }
+    @Test void goalRepairsSeveralBrokenOutputsThenWritesOnceAndRepairsItsCompletion() {
+        useGoalPolicy(8);
+        replies.add("I will prepare that now.");
+        replies.add("{\"type\":\"ACTION\",\"action\":");
+        replies.add("{\"type\":\"ACTION\",\"parameters\":{}}");
+        replies.add("{\"type\":\"ACTION\",\"action\":\"save_draft\",\"parameters\":{}}");
+        replies.add("The draft is saved.");
+        replies.add("{\"type\":\"COMPLETE\",\"message\":\"Draft saved.\"}");
+
+        var result = step.process(context).getIntentResult();
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.getMessage()).isEqualTo("Draft saved.");
+        assertThat(saves.get()).isEqualTo(1);
+        assertThat(store.value.steps()).hasSize(1);
+        assertThat(store.value.steps().getFirst().effect()).isEqualTo(WorkflowCheckpoint.Effect.EXECUTED);
+        assertThat(store.value.usage().modelCalls()).isEqualTo(6);
+        assertThat(store.value.usage().corrections()).isEqualTo(4);
+        var requests = org.mockito.ArgumentCaptor.forClass(AIGenerationRequest.class);
+        verify(core, times(6)).generateContent(requests.capture(), any());
+        assertThat(requests.getAllValues().get(1).getPrompt()).contains("previousFindingDetail", "NO_JSON_FOUND");
+        assertThat(requests.getAllValues().getLast().getPrompt()).contains("receipt", "EXECUTED");
+        verify(writer, times(1)).executeAction(anyMap(), any());
+    }
+    @Test void exhaustedGoalDoesNotPresentInternalRepairInstructionsAsCustomerSpeechOrReplayAWrite() {
+        useGoalPolicy(3);
+        replies.add("{\"type\":\"ACTION\",\"action\":\"save_draft\",\"parameters\":{}}");
+        for (int i = 0; i < 3; i++) replies.add("Not JSON");
+
+        var result = step.process(context).getIntentResult();
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.getMessage()).isNull();
+        assertThat(result.getData().get("workflow").toString()).contains("WORKFLOW_NO_PROGRESS", "Previous decision failure");
+        assertThat(store.value.steps().getFirst().effect()).isEqualTo(WorkflowCheckpoint.Effect.EXECUTED);
+        verify(writer, times(1)).executeAction(anyMap(), any());
+    }
+    private void useGoalPolicy(int noProgress) {
+        var policy = new WorkflowPolicy(true, 8, 3, 16, 8, Duration.ofSeconds(120),
+            new WorkflowGoalPolicy(true, Duration.ofMinutes(2), Duration.ZERO, noProgress, 6, List.of()));
+        var request = new BoundedWorkflowRunner.Request("work", "request", "authority", "definition", Instant.now().plusSeconds(120), false);
+        context.getOrchestrationContext().setWorkflowExecution(new WorkflowExecution(request, policy, store, authority));
     }
     @Test void hostCompletionFindingIsFedBackWithinTheSameBudgetWithoutPerformingAWrite() {
         when(authority.validateCompletion(any())).thenReturn(new BoundedWorkflowRunner.CompletionFinding(
