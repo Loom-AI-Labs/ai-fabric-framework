@@ -9,10 +9,14 @@ import java.sql.Types;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 import javax.sql.DataSource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.SqlParameterValue;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * JDBC durable execution state with optimistic compare-and-set transitions.
@@ -28,19 +32,40 @@ public final class JdbcDurableExecutionRepository
         protected_request, protected_result, status, failure_reason,
         deadline, created_at, updated_at, completed_at, expires_at,
         lease_owner, lease_until, attempt_count, version, protected_workflow_checkpoint,
-        goal_authority_reference, next_eligible_at, goal_notification_pending
+        goal_authority_reference, next_eligible_at, goal_notification_pending, external_goal
         """;
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate externalCommit;
 
     public JdbcDurableExecutionRepository(
         DataSource dataSource,
         boolean initializeSchema
     ) {
         this.jdbc = new JdbcTemplate(dataSource);
+        this.externalCommit = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        // Wake can run in a host's afterCommit callback; never publish work before its own commit.
+        externalCommit.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         if (initializeSchema) {
             initializeSchema();
         }
+    }
+
+    @Override public boolean supportsExternalGoals() { return true; }
+
+    @Override public Optional<DurableExecutionRecord> commitExternal(String invocationId,
+        UnaryOperator<DurableExecutionRecord> transition) {
+        return externalCommit.execute(tx -> {
+            var current = queryOne("SELECT " + SELECT_COLUMNS + " FROM " + TABLE
+                + " WHERE invocation_id = ? AND external_goal = TRUE FOR UPDATE", invocationId);
+            if (current.isEmpty()) return Optional.empty();
+            var next = transition.apply(current.get());
+            if (next == null || !compareAndSet(current.get(), next)) {
+                tx.setRollbackOnly();
+                return Optional.empty();
+            }
+            return Optional.of(next);
+        });
     }
 
     @Override
@@ -55,9 +80,9 @@ public final class JdbcDurableExecutionRepository
                   protected_request, protected_result, status, failure_reason,
                   deadline, created_at, updated_at, completed_at, expires_at,
                   lease_owner, lease_until, attempt_count, version, protected_workflow_checkpoint,
-                  goal_authority_reference, next_eligible_at, goal_notification_pending
+                  goal_authority_reference, next_eligible_at, goal_notification_pending, external_goal
                 ) VALUES (
-                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 record.invocationId(),
@@ -80,7 +105,8 @@ public final class JdbcDurableExecutionRepository
                 timestamp(record.leaseUntil()),
                 record.attemptCount(),
                 record.version(),
-                record.protectedWorkflowCheckpoint(), record.goalAuthorityReference(), timestamp(record.nextEligibleAt()), record.goalNotificationPending()
+                record.protectedWorkflowCheckpoint(), record.goalAuthorityReference(), timestamp(record.nextEligibleAt()),
+                record.goalNotificationPending(), record.externalGoal()
             );
             return record;
         } catch (DuplicateKeyException ex) {
@@ -122,6 +148,7 @@ public final class JdbcDurableExecutionRepository
         DurableExecutionRecord updated
     ) {
         if (!expected.invocationId().equals(updated.invocationId())
+            || expected.externalGoal() != updated.externalGoal()
             || updated.version() != expected.version() + 1) {
             throw new IllegalArgumentException(
                 "Execution transition must preserve ID and increment version"
@@ -182,12 +209,14 @@ public final class JdbcDurableExecutionRepository
                 + " WHERE status = ?"
                 + " OR (status = ? AND lease_until <= ?)"
                 + " OR (status = ? AND (next_eligible_at IS NULL OR next_eligible_at <= ?))"
+                + " OR (external_goal = TRUE AND deadline <= ? AND status IN ('RUNNING','WAITING_EXTERNAL','PAUSED','YIELDED','WAITING_FOR_INPUT'))"
                 + " ORDER BY updated_at ASC LIMIT ?",
             this::map,
             ExecutionHandleStatus.QUEUED.name(),
             ExecutionHandleStatus.RUNNING.name(),
             timestamp(now),
             ExecutionHandleStatus.YIELDED.name(), timestamp(now),
+            timestamp(now),
             positiveLimit(limit)
         );
     }
@@ -266,7 +295,8 @@ public final class JdbcDurableExecutionRepository
             resultSet.getInt("attempt_count"),
             resultSet.getLong("version"),
             resultSet.getString("protected_workflow_checkpoint"), resultSet.getString("goal_authority_reference"),
-            instant(resultSet, "next_eligible_at"), resultSet.getBoolean("goal_notification_pending")
+            instant(resultSet, "next_eligible_at"), resultSet.getBoolean("goal_notification_pending"),
+            resultSet.getBoolean("external_goal")
         );
     }
 
@@ -300,6 +330,8 @@ public final class JdbcDurableExecutionRepository
         jdbc.execute("ALTER TABLE ai_specialist_execution ADD COLUMN IF NOT EXISTS goal_authority_reference VARCHAR(512) NULL");
         jdbc.execute("ALTER TABLE ai_specialist_execution ADD COLUMN IF NOT EXISTS next_eligible_at TIMESTAMP NULL");
         jdbc.execute("ALTER TABLE ai_specialist_execution ADD COLUMN IF NOT EXISTS goal_notification_pending BOOLEAN NOT NULL DEFAULT FALSE");
+        jdbc.execute("ALTER TABLE ai_specialist_execution ADD COLUMN IF NOT EXISTS external_goal BOOLEAN NOT NULL DEFAULT FALSE");
+        jdbc.execute("CREATE INDEX IF NOT EXISTS idx_ai_execution_external_deadline ON " + TABLE + " (external_goal, status, deadline)");
         jdbc.execute("CREATE INDEX IF NOT EXISTS idx_ai_execution_goal_schedule ON " + TABLE + " (status, next_eligible_at, updated_at)");
         jdbc.execute("CREATE INDEX IF NOT EXISTS idx_ai_execution_goal_notifications ON " + TABLE + " (goal_notification_pending, updated_at)");
         jdbc.execute(

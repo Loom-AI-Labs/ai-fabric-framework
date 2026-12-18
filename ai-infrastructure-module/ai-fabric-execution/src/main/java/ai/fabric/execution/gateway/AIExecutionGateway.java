@@ -15,6 +15,11 @@ public interface AIExecutionGateway {
 
     default boolean controlGoal(String invocationId, GoalExecutionControl command, TrustedExecutionContext context) { return false; }
 
+    /** Only a trusted host with a due, authorized event can wake the original external wait. */
+    default boolean wakeExternal(String invocationId, TrustedExecutionContext context) {
+        throw new UnsupportedOperationException("DURABLE_EXTERNAL_WAIT_UNAVAILABLE");
+    }
+
     /** Protected host-state access. Never expose parameters/observations in an unfiltered public response. */
     default Optional<ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint> findWorkflowCheckpoint(
         String invocationId, TrustedExecutionContext context) { return Optional.empty(); }

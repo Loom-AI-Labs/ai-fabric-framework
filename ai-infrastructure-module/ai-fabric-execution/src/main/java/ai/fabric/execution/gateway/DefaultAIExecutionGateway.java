@@ -884,7 +884,8 @@ public final class DefaultAIExecutionGateway
             if (definition.executionProfile().workflowPolicy().goalMode() && orchestrationResult != null
                 && orchestrationResult.getData() != null && orchestrationResult.getData().get("workflow") instanceof Map<?, ?> workflow) {
                 String state = String.valueOf(workflow.get("state"));
-                if ("YIELDED".equals(state) || "PAUSED".equals(state) || "NEEDS_INPUT".equals(state))
+                if ("YIELDED".equals(state) || "PAUSED".equals(state) || "NEEDS_INPUT".equals(state)
+                    || "WAITING_EXTERNAL".equals(state))
                     return new AIExecutionResult<>(invocationId, definition.id(), "NEEDS_INPUT".equals(state) ? AIExecutionStatus.PAUSED : AIExecutionStatus.valueOf(state), null,
                         List.of(), diagnostics(definition, effective, orchestrationResult, 0), null, startedAt, clock.instant());
             }

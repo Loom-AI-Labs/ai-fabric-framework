@@ -24,6 +24,9 @@ public final class ConversationalAutonomyStep implements PipelineStep {
     private final OrchestrationProperties properties;
     private final AIActionRegistry registry;
     private final ObjectMapper mapper;
+    private ConversationTeam team;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void bindTeam(ConversationTeam published) { team = Objects.requireNonNull(published); }
     private static final Set<String> REPLAN_READ = Set.of("UPSTREAM_HTTP_400", "UPSTREAM_HTTP_404",
         "KNOWLEDGE_SOURCE_SELECTION_REQUIRED");
     public String getStepName() { return "ConversationalAutonomy"; }
@@ -68,7 +71,10 @@ public final class ConversationalAutonomyStep implements PipelineStep {
         final Instant ceiling = deadline;
         String id = "chat-work-" + context.getRequestId();
         String authorityHash = fingerprint(List.of(OrchestrationAuthContextResolver.from(original), profile));
-        String definitionHash = fingerprint(settings);
+        var published = Optional.ofNullable(team);
+        var members = published.map(t -> t.authorizedProfiles(profile)).orElse(List.of());
+        String definitionHash = published.map(t -> fingerprint(List.of(settings, t.definitionHash())))
+            .orElseGet(() -> fingerprint(settings));
         Runnable verify = () -> {
             if (!Instant.now().isBefore(ceiling)) throw new WorkflowAllowance.Stop("WORKFLOW_AUTHORITY_EXPIRED");
             if (original.getOrchestrationTurnGuard() != null) original.getOrchestrationTurnGuard().verifyBeforeOrchestration();
@@ -79,11 +85,26 @@ public final class ConversationalAutonomyStep implements PipelineStep {
         var policy = new WorkflowPolicy(true, settings.getMaxActionsPerSegment(), settings.getMaxWritesPerSegment(),
             settings.getMaxModelCallsPerSegment(), settings.getMaxCorrectionsPerSegment(), Duration.ofSeconds(settings.getSegmentSeconds()),
             new WorkflowGoalPolicy(true, Duration.ofSeconds(settings.getMaxElapsedSeconds()), Duration.ZERO,
-                settings.getMaxConsecutiveNoProgress(), settings.getMaxConsecutivePlannerFailures(), List.of()));
+                settings.getMaxConsecutiveNoProgress(), settings.getMaxConsecutivePlannerFailures(),
+                members.stream().map(WorkflowDelegationProfile::profileId).toList()));
         var request = new BoundedWorkflowRunner.Request(id, fingerprint(context.getEffectiveQuery()), authorityHash, definitionHash, deadline, false);
         var authority = new WorkflowExecution.Authority() {
             public boolean continueWithinRequest() { return true; }
             public boolean conversationalConfirmation() { return true; }
+            public Optional<ConversationTeam> conversationTeam() { return published; }
+            public List<WorkflowDelegationProfile> delegatedProfiles() { return members; }
+            public void verifyDelegation(WorkflowDelegation task) {
+                verify.run();
+                // Active chat grants no additional file/work authority through planner references.
+                if (!task.workReferences().isEmpty() || !task.sourceReferences().isEmpty()
+                    || members.stream().noneMatch(p -> p.profileId().equals(task.profileId())))
+                    throw new SecurityException("WORKFLOW_DELEGATION_DENIED");
+            }
+            public void verifyDelegatedAction(WorkflowDelegation task, String action, Map<String, Object> parameters) {
+                verifyDelegation(task);
+                if (members.stream().noneMatch(p -> p.profileId().equals(task.profileId()) && p.allowedActions().contains(action)))
+                    throw new SecurityException("WORKFLOW_DELEGATED_ACTION_DENIED");
+            }
             public void verify(BoundedWorkflowRunner.Request bound) {
                 if (!request.equals(bound)) throw new SecurityException("WORKFLOW_TURN_BINDING_DENIED");
                 verify.run();

@@ -27,15 +27,14 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.h2.jdbcx.JdbcDataSource;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.core.task.support.TaskExecutorAdapter;
 
 /** Real manifest/schema, native gateway, pipeline runner, and JDBC scheduler; only the model transport is scripted. */
 class CompiledGoalExecutionIntegrationTest {
-    @ParameterizedTest @ValueSource(booleans = {false, true}) @SuppressWarnings("unchecked")
-    void compiledGoalCrossesSegmentsThenResumesVerifiedDirectiveWithoutChangingNativeInput(boolean structuredOutput) {
+    @ParameterizedTest @CsvSource({"false,false", "true,false", "false,true", "true,true"}) @SuppressWarnings("unchecked")
+    void compiledGoalCrossesSegmentsThenResumesVerifiedDirectiveWithoutChangingNativeInput(boolean structuredOutput, boolean external) {
         var mapper = ManifestTestFixtures.objectMapper();
         ObjectNode resource = mapper.valueToTree(ManifestTestFixtures.manifest());
         ObjectNode spec = (ObjectNode) resource.path("spec");
@@ -71,9 +70,13 @@ class CompiledGoalExecutionIntegrationTest {
             WorkflowModelCallScope.beforeModelCall();
             AIGenerationRequest request = invocation.getArgument(0);
             assertThat(request.getPrompt()).contains("directiveContext", "requestRevision");
+            if (external && revision.get() == 1) assertThat(request.getSystemPrompt()).contains("WAIT_EXTERNAL");
+            else assertThat(request.getSystemPrompt()).doesNotContain("WAIT_EXTERNAL");
+            if (external) assertThat(request.getSystemPrompt()).contains("untrusted worker evidence");
+            if (external && revision.get() == 2) assertThat(request.getPrompt()).contains("current-evidence");
             int call = calls.incrementAndGet();
             String reply = call <= 4 ? "{\"type\":\"INVALID\"}" : revision.get() == 1
-                ? "{\"type\":\"NEEDS_INPUT\",\"questions\":[\"Which connection?\"]}"
+                ? external ? "{\"type\":\"WAIT_EXTERNAL\"}" : "{\"type\":\"NEEDS_INPUT\",\"questions\":[\"Which connection?\"]}"
                 : "{\"type\":\"COMPLETE\",\"message\":\"Prepared with the supplied connection.\"}";
             return AIGenerationResponse.builder().content(reply).build();
         });
@@ -106,7 +109,11 @@ class CompiledGoalExecutionIntegrationTest {
                 record.specialistContentHash(), record.deadline(), false), definition.executionProfile().workflowPolicy(),
                 new DurableWorkflowCheckpointStore(repository, security, mapper, clock, record), new WorkflowExecution.Authority() {
                     public boolean resumeGoal() { return claimed.get().resumeRequested(); }
-                    public Map<String, Object> directiveContext() { return Map.of("requestRevision", revision.get(), "query", "Use the owned connection reference"); }
+                    public boolean externalWaitingAllowed() { return claimed.get().externalGoal() && revision.get() == 1; }
+                    public Map<String, Object> directiveContext() {
+                        if (external) return Map.of("requestRevision", revision.get(), "observation", revision.get() == 2 ? "current-evidence" : "pending");
+                        return Map.of("requestRevision", revision.get(), "query", "Use the owned connection reference");
+                    }
                     public void verify(BoundedWorkflowRunner.Request request) { assertThat(claimed.get().authorityReference()).isEqualTo("work-authority"); }
                     public String fingerprint(Map<String, Object> values) { return security.canonicalHash(values); }
                     public BoundedWorkflowRunner.Outcome reconcile(WorkflowCheckpoint.Step step) { throw new AssertionError(); }
@@ -119,6 +126,12 @@ class CompiledGoalExecutionIntegrationTest {
         var hostClaims = new AtomicInteger();
         gateway.setDurableGoalExecutionHost(new DurableGoalExecutionHost() {
             public AIExecutionRequest<?> prepareSubmission(GoalExecutionRequest request) { return request.request(); }
+            public boolean beforeExternalCommit(GoalExecutionClaim claim, AIExecutionResult<?> result) {
+                assertThat(claim.externalGoal()).isTrue();
+                assertThat(claim.resumeRequested()).isFalse();
+                assertThat(claimed.get()).isNull();
+                return false;
+            }
             public AIExecutionResult<?> executeSegment(GoalExecutionClaim claim, AIExecutionRequest<?> persisted,
                 java.util.function.Function<AIExecutionRequest<?>, AIExecutionResult<?>> execute) {
                 hostClaims.incrementAndGet(); claimed.set(claim);
@@ -126,21 +139,23 @@ class CompiledGoalExecutionIntegrationTest {
             }
         });
         var now = Instant.now();
-        var trusted = new TrustedExecutionContext(new ExecutionPrincipal("owner", ExecutionPrincipalType.END_USER),
-            new ExecutionSubjectRef("resource", "owned-resource"), ExecutionSource.INTERACTIVE, "tenant", "deployment",
+        var trusted = new TrustedExecutionContext(new ExecutionPrincipal("owner", external ? ExecutionPrincipalType.SERVICE : ExecutionPrincipalType.END_USER),
+            new ExecutionSubjectRef("resource", "owned-resource"), external ? ExecutionSource.APPLICATION : ExecutionSource.INTERACTIVE, "tenant", "deployment",
             Set.of("specialist:support-knowledge@1", "vector:support-policy"), "correlation", now);
         JsonNode nativeInput = mapper.createObjectNode().put("query", "Prepare the selected resource");
         var request = new AIExecutionRequest<>(compiled.id(), nativeInput, trusted, null, now.plusSeconds(86400), "goal");
-        var accepted = gateway.submitGoal(new GoalExecutionRequest(request, "work-authority"));
+        var accepted = gateway.submitGoal(new GoalExecutionRequest(request, "work-authority", external));
         for (int i = 0; i < 6 && gateway.find(accepted.invocationId(), trusted).orElseThrow().handle().status() == ExecutionHandleStatus.YIELDED; i++) gateway.recover();
         var waiting = gateway.find(accepted.invocationId(), trusted).orElseThrow();
-        assertThat(waiting.handle().status()).as("%s", waiting.result()).isEqualTo(ExecutionHandleStatus.PAUSED);
-        assertThat(waiting.handle().failureReason()).isEqualTo("NEEDS_INPUT");
+        assertThat(waiting.handle().status()).as("%s", waiting.result()).isEqualTo(external ? ExecutionHandleStatus.WAITING_EXTERNAL : ExecutionHandleStatus.PAUSED);
+        assertThat(waiting.handle().failureReason()).isEqualTo(external ? null : "NEEDS_INPUT");
         assertThat(waiting.handle().deadline()).isEqualTo(request.deadline().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
         var before = gateway.findWorkflowCheckpoint(accepted.invocationId(), trusted).orElseThrow();
-        assertThat(before.state()).isEqualTo(WorkflowCheckpoint.State.NEEDS_INPUT);
+        assertThat(before.state()).isEqualTo(external ? WorkflowCheckpoint.State.WAITING_EXTERNAL : WorkflowCheckpoint.State.NEEDS_INPUT);
+        assertThat(gateway.recover().dispatched()).isZero();
         revision.set(2);
-        assertThat(gateway.controlGoal(accepted.invocationId(), GoalExecutionControl.RESUME, trusted)).isTrue();
+        assertThat(gateway.controlGoal(accepted.invocationId(), GoalExecutionControl.RESUME, trusted)).isEqualTo(!external);
+        assertThat(gateway.wakeExternal(accepted.invocationId(), trusted)).isEqualTo(external);
         for (int i = 0; i < 3 && gateway.find(accepted.invocationId(), trusted).orElseThrow().handle().status() == ExecutionHandleStatus.YIELDED; i++) gateway.recover();
         var completed = gateway.find(accepted.invocationId(), trusted).orElseThrow();
         assertThat(completed.handle().status()).as("%s", completed.result()).isEqualTo(ExecutionHandleStatus.SUCCEEDED);

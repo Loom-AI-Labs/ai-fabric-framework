@@ -9,6 +9,15 @@ public interface DurableGoalExecutionHost {
     /** Bind verified current authority around execute.apply(restoredRequest), then release host resources. */
     AIExecutionResult<?> executeSegment(GoalExecutionClaim claim, AIExecutionRequest<?> persistedRequest,
         Function<AIExecutionRequest<?>, AIExecutionResult<?>> execute);
+    /**
+     * External goals only, in the fenced JDBC transaction with the execution row locked.
+     * Recheck current grant and job state, persist consumed cursor and intents using the same
+     * DataSource. No remote calls. Return true ONLY for a WAITING_EXTERNAL result with a due
+     * wake. Throw SecurityException to veto a revoked grant. Do not depend on segment locals.
+     */
+    default boolean beforeExternalCommit(GoalExecutionClaim claim, AIExecutionResult<?> result) {
+        throw new SecurityException("DURABLE_EXTERNAL_COMMIT_UNAVAILABLE");
+    }
     /** Post-commit, at-least-once notification. Canonical finalization must be idempotent by invocation ID. */
     default void executionUpdated(ExecutionSnapshot snapshot, String authorityReference) {}
 }

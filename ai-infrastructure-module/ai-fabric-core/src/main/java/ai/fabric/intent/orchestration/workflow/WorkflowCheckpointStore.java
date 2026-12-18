@@ -8,6 +8,9 @@ import java.util.Optional;
  * never as a fallback for failed durable storage.
  */
 public interface WorkflowCheckpointStore {
+    /** Immutable host kind of the leased execution. Active-turn and ordinary stores cannot park. */
+    default boolean externalGoal() { return false; }
+
     /** Verify the host execution's lease or active-turn guard before dispatch. */
     void verifyLease(String workId);
     Optional<WorkflowCheckpoint> find(String workId);

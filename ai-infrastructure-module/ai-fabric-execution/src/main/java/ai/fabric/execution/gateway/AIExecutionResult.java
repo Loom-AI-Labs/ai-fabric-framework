@@ -69,9 +69,13 @@ public record AIExecutionResult<O>(
                 "Waiting execution cannot contain output, failure, or action proposal"
             );
         }
+        if (status == AIExecutionStatus.WAITING_EXTERNAL && failure != null) {
+            throw new IllegalArgumentException("External waiting is not an execution failure");
+        }
         if (status != AIExecutionStatus.SUCCEEDED
             && status != AIExecutionStatus.CONFIRMATION_REQUIRED
             && status != AIExecutionStatus.WAITING_FOR_INPUT
+            && status != AIExecutionStatus.WAITING_EXTERNAL
             && status != AIExecutionStatus.YIELDED
             && status != AIExecutionStatus.PAUSED
             && failure == null) {

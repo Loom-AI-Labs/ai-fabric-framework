@@ -49,11 +49,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.core.task.support.TaskExecutorAdapter;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class DurableAIExecutionGatewayTest {
 
@@ -203,6 +210,211 @@ class DurableAIExecutionGatewayTest {
         assertThat(snapshot.result().status()).isEqualTo(AIExecutionStatus.PAUSED);
         assertThat(repository.findById(accepted.invocationId()).orElseThrow().goalAuthorityReference()).isEqualTo("authority");
         verify(runner, never()).executeAssigned(anyString(), any());
+    }
+
+    private final class ExternalHost implements DurableGoalExecutionHost {
+        final DataSource source;
+        final JdbcDurableExecutionRepository repository;
+        final JdbcTemplate jdbc;
+        final TrustedExecutionContext owner = context("owner", "account-42");
+        final GoalExecutionRequest submission = new GoalExecutionRequest(
+            request(new ResolverInput("Inspect"), "external-key", owner), "grant-42", true);
+        final AtomicInteger calls = new AtomicInteger();
+        final AtomicInteger due = new AtomicInteger();
+        boolean denyCommit;
+        boolean crashBeforePark;
+        int expectedAttempt = 1;
+        boolean replaceInput;
+        Runnable duringInference = () -> {};
+
+        ExternalHost() {
+            this(dataSource());
+        }
+
+        ExternalHost(DataSource source) {
+            this.source = source;
+            repository = new JdbcDurableExecutionRepository(source, true);
+            jdbc = new JdbcTemplate(source);
+            jdbc.execute("CREATE TABLE test_consumed (lease_id VARCHAR(160) PRIMARY KEY)");
+        }
+
+        DurableAIExecutionGateway restart(AsyncTaskExecutor executor, Instant at) {
+            var clock = Clock.fixed(at, ZoneOffset.UTC);
+            var repo = new JdbcDurableExecutionRepository(source, false);
+            var security = security();
+            var runner = runner();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                String id = invocation.getArgument(0);
+                var record = repo.findById(id).orElseThrow();
+                var store = new DurableWorkflowCheckpointStore(repo, security, objectMapper(), clock, record);
+                var request = new BoundedWorkflowRunner.Request(id, record.requestFingerprint(), record.accessFingerprint(),
+                    record.specialistContentHash(), record.deadline(), false);
+                var actions = mock(BoundedWorkflowRunner.Actions.class);
+                when(actions.externalWaitingAllowed()).thenReturn(true);
+                var checkpoint = new BoundedWorkflowRunner(store, clock).run(request, goalPolicy(), (c, allowance) -> {
+                    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                    allowance.modelCall();
+                    calls.incrementAndGet();
+                    duringInference.run();
+                    return new BoundedWorkflowRunner.Decision(BoundedWorkflowRunner.DecisionType.WAIT_EXTERNAL, null, null, null, null);
+                }, actions);
+                assertThat(checkpoint.state()).isEqualTo(WorkflowCheckpoint.State.WAITING_EXTERNAL);
+                return new AIExecutionResult<>(id, SPECIALIST_ID, AIExecutionStatus.WAITING_EXTERNAL,
+                    null, List.of(), Map.of(), null, at, at);
+            }).when(runner).executeAssigned(anyString(), any());
+            var gateway = gateway(runner, goalRegistry(), repo, security, executor, clock, 2);
+            gateway.setDurableGoalExecutionHost(this);
+            return gateway;
+        }
+
+        public AIExecutionRequest<?> prepareSubmission(GoalExecutionRequest goal) { return goal.request(); }
+        public AIExecutionResult<?> executeSegment(GoalExecutionClaim claim, AIExecutionRequest<?> persisted,
+            java.util.function.Function<AIExecutionRequest<?>, AIExecutionResult<?>> execute) {
+            assertThat(claim.externalGoal()).isTrue();
+            assertThat(claim.resumeRequested()).isFalse();
+            assertThat(claim.deadline()).isEqualTo(DEADLINE);
+            assertThat(claim.attemptCount()).isEqualTo(expectedAttempt);
+            return execute.apply(replaceInput ? request(new ResolverInput("Changed"), "external-key", owner) : persisted);
+        }
+        public boolean beforeExternalCommit(GoalExecutionClaim claim, AIExecutionResult<?> result) {
+            assertThat(TransactionSynchronizationManager.hasResource(source)).isTrue();
+            jdbc.update("INSERT INTO test_consumed VALUES (?)", claim.leaseOwner());
+            if (crashBeforePark) throw new IllegalStateException("interrupted park");
+            if (denyCommit) throw new SecurityException("revoked");
+            return due.getAndUpdate(n -> Math.max(0, n - 1)) > 0;
+        }
+        int committed() { return jdbc.queryForObject("SELECT COUNT(*) FROM test_consumed", Integer.class); }
+    }
+
+    @Test void restartAndCompetingWakesQueueOnceEvenWhenExecutorRejectsTheSignal() throws Exception {
+        verifyRestartAndCompetingWakes(dataSource());
+    }
+
+    void verifyRestartAndCompetingWakes(DataSource source) throws Exception {
+        var host = new ExternalHost(source);
+        var first = host.restart(directExecutor(), NOW);
+        String id = first.submitGoal(host.submission).invocationId();
+        var parked = first.find(id, host.owner).orElseThrow();
+        assertThat(parked.handle().status()).isEqualTo(ExecutionHandleStatus.WAITING_EXTERNAL);
+        assertThat(parked.result().status()).isEqualTo(AIExecutionStatus.WAITING_EXTERNAL);
+        assertThat(parked.result().output()).isNull();
+        assertThat(first.submitGoal(host.submission).invocationId()).isEqualTo(id);
+        assertThat(first.controlGoal(id, GoalExecutionControl.RESUME, host.owner)).isFalse();
+        assertThat(first.wakeExternal(id, context("foreign", "account-42"))).isFalse();
+        assertThat(first.wakeExternal(id, context("owner", "account-43"))).isFalse();
+        var wrongScopes = new TrustedExecutionContext(host.owner.initiator(), host.owner.subject(), host.owner.source(),
+            host.owner.tenantId(), host.owner.deploymentId(), Set.of(), "other", NOW);
+        assertThat(first.wakeExternal(id, wrongScopes)).isFalse();
+        assertThat(first.find(id, wrongScopes)).isEmpty();
+        var one = host.restart(rejectingExecutor(), NOW.plusSeconds(1));
+        var two = host.restart(rejectingExecutor(), NOW.plusSeconds(1));
+        assertThat(one.recover().dispatched()).isZero();
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> { start.await(); return one.wakeExternal(id, host.owner); });
+            var b = pool.submit(() -> { start.await(); return two.wakeExternal(id, host.owner); });
+            start.countDown();
+            assertThat(List.of(a.get(5, TimeUnit.SECONDS), b.get(5, TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
+        }
+        assertThat(host.repository.findById(id).orElseThrow().status()).isEqualTo(ExecutionHandleStatus.QUEUED);
+        var recovered = host.restart(directExecutor(), NOW.plusSeconds(3));
+        assertThat(recovered.recover().dispatched()).isEqualTo(1);
+        assertThat(recovered.recover().dispatched()).isZero();
+        assertThat(host.calls.get()).isEqualTo(2);
+        assertThat(host.committed()).isEqualTo(2);
+        var checkpoint = recovered.findWorkflowCheckpoint(id, host.owner).orElseThrow();
+        assertThat(checkpoint.usage().modelCalls()).isEqualTo(2);
+        assertThat(checkpoint.deadline()).isEqualTo(DEADLINE);
+        assertThat(checkpoint.state()).isEqualTo(WorkflowCheckpoint.State.WAITING_EXTERNAL);
+        assertThat(host.repository.findById(id).orElseThrow().leaseOwner()).isNull();
+    }
+
+    @Test void dueAtParkRequeuesWithoutUsingTheCrashBudgetAndRevocationRollsBackTheCursor() {
+        var host = new ExternalHost();
+        host.due.set(4);
+        var gateway = host.restart(directExecutor(), NOW);
+        String id = gateway.submitGoal(host.submission).invocationId();
+        assertThat(host.calls.get()).isEqualTo(5);
+        assertThat(host.committed()).isEqualTo(5);
+        var record = host.repository.findById(id).orElseThrow();
+        assertThat(record.status()).isEqualTo(ExecutionHandleStatus.WAITING_EXTERNAL);
+        assertThat(record.attemptCount()).isZero();
+        assertThat(record.nextEligibleAt()).isNull();
+        host.denyCommit = true;
+        assertThat(gateway.wakeExternal(id, host.owner)).isTrue();
+        assertThat(host.committed()).isEqualTo(5);
+        assertThat(gateway.find(id, host.owner).orElseThrow().result().status()).isEqualTo(AIExecutionStatus.DENIED);
+        assertThat(gateway.wakeExternal(id, host.owner)).isFalse();
+        assertThat(gateway.recover().dispatched()).isZero();
+    }
+
+    @Test void interruptedParkCannotConsumeANewerSnapshotWithoutReplanning() {
+        var host = new ExternalHost();
+        var first = host.restart(directExecutor(), NOW);
+        host.crashBeforePark = true;
+        String id = first.submitGoal(host.submission).invocationId();
+        var abandoned = host.repository.findById(id).orElseThrow();
+        assertThat(abandoned.status()).isEqualTo(ExecutionHandleStatus.RUNNING);
+        assertThat(first.findWorkflowCheckpoint(id, host.owner).orElseThrow().state()).isEqualTo(WorkflowCheckpoint.State.WAITING_EXTERNAL);
+        assertThat(host.committed()).isZero();
+        assertThat(first.wakeExternal(id, host.owner)).isFalse();
+        host.crashBeforePark = false;
+        host.expectedAttempt = 2;
+        var recovered = host.restart(directExecutor(), abandoned.leaseUntil().plusMillis(1));
+        assertThat(recovered.recover().dispatched()).isEqualTo(1);
+        assertThat(host.committed()).isEqualTo(1);
+        assertThat(host.calls.get()).isEqualTo(2);
+        assertThat(recovered.findWorkflowCheckpoint(id, host.owner).orElseThrow().usage().modelCalls()).isEqualTo(2);
+        var parked = host.repository.findById(id).orElseThrow();
+        assertThat(parked.status()).isEqualTo(ExecutionHandleStatus.WAITING_EXTERNAL);
+        assertThat(parked.attemptCount()).isEqualTo(1);
+        assertThat(host.repository.compareAndSet(abandoned, abandoned.withWorkflowCheckpoint("stale", NOW))).isFalse();
+    }
+
+    @Test void cancellationDuringInferenceFencesTheLeaseAndCannotBeUndoneByALateEvent() {
+        var host = new ExternalHost();
+        var gateway = host.restart(directExecutor(), NOW);
+        String id = gateway.submitGoal(host.submission).invocationId();
+        host.duringInference = () -> {
+            assertThat(gateway.wakeExternal(id, host.owner)).isFalse();
+            assertThat(gateway.cancel(id, host.owner)).isTrue();
+        };
+        assertThat(gateway.wakeExternal(id, host.owner)).isTrue();
+        assertThat(gateway.find(id, host.owner).orElseThrow().handle().status()).isEqualTo(ExecutionHandleStatus.CANCELLED);
+        assertThat(gateway.findWorkflowCheckpoint(id, host.owner).orElseThrow().usage().modelCalls()).isEqualTo(2);
+        assertThat(host.committed()).isEqualTo(1);
+        assertThat(gateway.wakeExternal(id, host.owner)).isFalse();
+    }
+
+    @Test void expiryScansParkedAndPausedExternalRunsAndRejectsLateWake() {
+        for (String mode : List.of("recovery", "paused", "late-wake")) {
+            var host = new ExternalHost();
+            var gateway = host.restart(directExecutor(), NOW);
+            String id = gateway.submitGoal(host.submission).invocationId();
+            if (mode.equals("paused")) {
+                assertThat(gateway.controlGoal(id, GoalExecutionControl.PAUSE, host.owner)).isTrue();
+                assertThat(gateway.wakeExternal(id, host.owner)).isFalse();
+            }
+            var expired = host.restart(directExecutor(), DEADLINE);
+            if (mode.equals("late-wake")) assertThat(expired.wakeExternal(id, host.owner)).isFalse();
+            else assertThat(expired.recover().deadlineFailures()).isEqualTo(1);
+            var snapshot = expired.find(id, host.owner).orElseThrow();
+            assertThat(snapshot.handle().status()).isEqualTo(ExecutionHandleStatus.EXPIRED);
+            assertThat(snapshot.result().status()).isEqualTo(AIExecutionStatus.DEADLINE_EXCEEDED);
+            assertThat(expired.findWorkflowCheckpoint(id, host.owner).orElseThrow().state()).isEqualTo(WorkflowCheckpoint.State.STOPPED);
+            assertThat(expired.controlGoal(id, GoalExecutionControl.RESUME, host.owner)).isFalse();
+            assertThat(host.calls.get()).isEqualTo(1);
+        }
+    }
+
+    @Test void changedNativeInputCannotInjectNewEvidenceOrStartInference() {
+        var host = new ExternalHost();
+        var gateway = host.restart(directExecutor(), NOW);
+        String id = gateway.submitGoal(host.submission).invocationId();
+        host.replaceInput = true;
+        assertThat(gateway.wakeExternal(id, host.owner)).isTrue();
+        assertThat(gateway.find(id, host.owner).orElseThrow().result().status()).isEqualTo(AIExecutionStatus.DENIED);
+        assertThat(host.calls.get()).isEqualTo(1);
     }
 
     private WorkflowPolicy goalPolicy() {

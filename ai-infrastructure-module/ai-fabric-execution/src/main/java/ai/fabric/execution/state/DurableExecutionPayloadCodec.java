@@ -63,11 +63,17 @@ public final class DurableExecutionPayloadCodec {
     }
 
     public String protectRequest(String invocationId, AIExecutionRequest<?> request, String goalAuthorityReference) {
+        return protectRequest(invocationId, request, goalAuthorityReference, false);
+    }
+
+    public String protectRequest(String invocationId, AIExecutionRequest<?> request, String goalAuthorityReference,
+                                 boolean externalGoal) {
         Objects.requireNonNull(request, "request is required");
         TrustedExecutionContext context =
             request.trustedExecutionContext();
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("goalAuthorityReference", goalAuthorityReference);
+        if (externalGoal) payload.put("externalGoal", true);
         payload.put("input", objectMapper.valueToTree(request.input()));
         payload.put("principalId", context.initiator().principalId());
         payload.put(
@@ -91,15 +97,27 @@ public final class DurableExecutionPayloadCodec {
         return security.protect(payload, binding(invocationId, "request"));
     }
 
-    public AIExecutionRequest<Object> unprotectRequest(
-        DurableExecutionRecord record
-    ) {
+    private Map<String, Object> requestPayload(DurableExecutionRecord record) {
         Map<String, Object> payload = security.unprotect(
             record.protectedRequest(),
             binding(record.invocationId(), "request")
         );
-        if (!Objects.equals(optional(payload, "goalAuthorityReference"), record.goalAuthorityReference()))
+        if (!Objects.equals(optional(payload, "goalAuthorityReference"), record.goalAuthorityReference())
+            || Boolean.TRUE.equals(payload.get("externalGoal")) != record.externalGoal()
+            || (record.externalGoal() && !record.deadline().equals(instant(payload, "deadline"))))
             throw new SecurityException("DURABLE_GOAL_AUTHORITY_BINDING_MISMATCH");
+        return payload;
+    }
+
+    /** Scope checks for controls must work even if the pinned specialist has since been retired. */
+    public boolean matchesExternalScopes(DurableExecutionRecord record, TrustedExecutionContext context) {
+        return scopes(requestPayload(record).get("grantedScopes")).equals(context.grantedScopes());
+    }
+
+    public AIExecutionRequest<Object> unprotectRequest(
+        DurableExecutionRecord record
+    ) {
+        var payload = requestPayload(record);
         RegisteredSpecialist specialist =
             specialistRegistry.requireRegistered(record.specialistId());
         Object input = convert(
@@ -170,6 +188,7 @@ public final class DurableExecutionPayloadCodec {
         var payload = security.unprotect(record.protectedWorkflowCheckpoint(), "workflow-checkpoint:" + record.invocationId());
         var checkpoint = objectMapper.convertValue(payload.get("checkpoint"), ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.class);
         if (!checkpoint.workId().equals(record.invocationId())
+            || checkpoint.deadline().isAfter(record.deadline())
             || !security.sameFingerprint(checkpoint.authorityFingerprint(), record.accessFingerprint())
             || !security.sameFingerprint(checkpoint.definitionFingerprint(), record.specialistContentHash())
             || !security.sameFingerprint(checkpoint.requestFingerprint(), record.requestFingerprint()))

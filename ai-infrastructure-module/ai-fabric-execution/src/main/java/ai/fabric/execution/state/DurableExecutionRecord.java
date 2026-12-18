@@ -33,9 +33,22 @@ public record DurableExecutionRecord(
     String protectedWorkflowCheckpoint,
     String goalAuthorityReference,
     Instant nextEligibleAt,
-    boolean goalNotificationPending
+    boolean goalNotificationPending,
+    boolean externalGoal
 ) {
     private static final Pattern SHA_256 = Pattern.compile("[a-f0-9]{64}");
+
+    public DurableExecutionRecord(String invocationId, SpecialistId specialistId, String specialistContentHash,
+        String accessFingerprint, String idempotencyFingerprint, String requestFingerprint, String protectedRequest,
+        String protectedResult, ExecutionHandleStatus status, String failureReason, Instant deadline,
+        Instant createdAt, Instant updatedAt, Instant completedAt, Instant expiresAt, String leaseOwner,
+        Instant leaseUntil, int attemptCount, long version, String protectedWorkflowCheckpoint,
+        String goalAuthorityReference, Instant nextEligibleAt, boolean goalNotificationPending) {
+        this(invocationId, specialistId, specialistContentHash, accessFingerprint, idempotencyFingerprint,
+            requestFingerprint, protectedRequest, protectedResult, status, failureReason, deadline, createdAt,
+            updatedAt, completedAt, expiresAt, leaseOwner, leaseUntil, attemptCount, version, protectedWorkflowCheckpoint,
+            goalAuthorityReference, nextEligibleAt, goalNotificationPending, false);
+    }
 
     public DurableExecutionRecord(String invocationId, SpecialistId specialistId, String specialistContentHash,
         String accessFingerprint, String idempotencyFingerprint, String requestFingerprint, String protectedRequest,
@@ -64,59 +77,78 @@ public record DurableExecutionRecord(
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
             idempotencyFingerprint, requestFingerprint, protectedRequest, protectedResult, status, failureReason,
             deadline, createdAt, now, completedAt, expiresAt, leaseOwner, leaseUntil, attemptCount, version + 1, checkpoint,
-            goalAuthorityReference, nextEligibleAt, goalNotificationPending);
+            goalAuthorityReference, nextEligibleAt, goalNotificationPending, externalGoal);
     }
 
     public boolean goalExecution() { return goalAuthorityReference != null; }
 
     public DurableExecutionRecord withGoalAuthority(String reference) {
+        return withGoalAuthority(reference, false);
+    }
+
+    public DurableExecutionRecord withGoalAuthority(String reference, boolean external) {
         if (reference == null || reference.isBlank() || reference.length() > 512 || status != ExecutionHandleStatus.QUEUED)
             throw new IllegalArgumentException("Invalid durable goal authority reference");
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
             idempotencyFingerprint, requestFingerprint, protectedRequest, protectedResult, status, failureReason,
             deadline, createdAt, updatedAt, completedAt, expiresAt, leaseOwner, leaseUntil, attemptCount, version,
-            protectedWorkflowCheckpoint, reference, null, false);
+            protectedWorkflowCheckpoint, reference, null, false, external);
+    }
+
+    /** Release the claim without spending a recovery attempt; wake never resets prior crash history. */
+    public DurableExecutionRecord externalWait(String result, String checkpoint, boolean wake, Instant now) {
+        if (!externalGoal || !now.isBefore(deadline) || checkpoint == null
+            || (status != ExecutionHandleStatus.RUNNING && !(wake && status == ExecutionHandleStatus.WAITING_EXTERNAL)))
+            throw new IllegalStateException("Invalid external wait transition");
+        return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
+            idempotencyFingerprint, requestFingerprint, protectedRequest, wake ? null : result,
+            wake ? ExecutionHandleStatus.QUEUED : ExecutionHandleStatus.WAITING_EXTERNAL, null,
+            deadline, createdAt, now, null, expiresAt, null, null,
+            status == ExecutionHandleStatus.RUNNING ? Math.max(0, attemptCount - 1) : attemptCount, version + 1,
+            checkpoint, goalAuthorityReference, null, true, true);
     }
 
     public DurableExecutionRecord goalTransition(ExecutionHandleStatus newStatus, String result, String reason,
         Instant eligibleAt, Instant now, boolean successfulSegment) {
-        if (!goalExecution() || terminal() || (newStatus != ExecutionHandleStatus.YIELDED
+        if (!goalExecution() || terminal() || status == ExecutionHandleStatus.WAITING_EXTERNAL || (newStatus != ExecutionHandleStatus.YIELDED
             && newStatus != ExecutionHandleStatus.PAUSED && newStatus != ExecutionHandleStatus.QUEUED))
             throw new IllegalStateException("Invalid nonterminal goal transition");
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
             idempotencyFingerprint, requestFingerprint, protectedRequest, result, newStatus, reason,
             deadline, createdAt, now, null, expiresAt, null, null,
             newStatus == ExecutionHandleStatus.QUEUED ? 0 : successfulSegment ? Math.max(0, attemptCount - 1) : attemptCount, version + 1,
-            protectedWorkflowCheckpoint, goalAuthorityReference, eligibleAt, true);
+            protectedWorkflowCheckpoint, goalAuthorityReference, eligibleAt, true, externalGoal);
     }
 
     public DurableExecutionRecord controlled(ExecutionHandleStatus newStatus, String result, String checkpoint,
         String reason, Instant now, Duration retention) {
-        if (!goalExecution() || terminal() || (newStatus != ExecutionHandleStatus.QUEUED
+        boolean expired = externalGoal && newStatus == ExecutionHandleStatus.EXPIRED && !now.isBefore(deadline);
+        if (!goalExecution() || terminal() || (newStatus == ExecutionHandleStatus.QUEUED && status != ExecutionHandleStatus.PAUSED)
+            || (!expired && newStatus != ExecutionHandleStatus.QUEUED
             && newStatus != ExecutionHandleStatus.PAUSED && newStatus != ExecutionHandleStatus.CANCELLED))
             throw new IllegalStateException("Invalid goal control transition");
-        boolean cancelled = newStatus == ExecutionHandleStatus.CANCELLED;
+        boolean stopped = expired || newStatus == ExecutionHandleStatus.CANCELLED;
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
             idempotencyFingerprint, requestFingerprint, protectedRequest, result, newStatus, reason, deadline, createdAt,
-            now, cancelled ? now : null, cancelled ? now.plus(retention) : expiresAt, null, null,
+            now, stopped ? now : null, stopped ? now.plus(retention) : expiresAt, null, null,
             newStatus == ExecutionHandleStatus.QUEUED ? 0 : attemptCount, version + 1, checkpoint,
-            goalAuthorityReference, newStatus == ExecutionHandleStatus.QUEUED ? now : null, true);
+            goalAuthorityReference, newStatus == ExecutionHandleStatus.QUEUED ? now : null, true, externalGoal);
     }
 
     public DurableExecutionRecord notificationDelivered() {
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
             idempotencyFingerprint, requestFingerprint, protectedRequest, protectedResult, status, failureReason,
             deadline, createdAt, updatedAt, completedAt, expiresAt, leaseOwner, leaseUntil, attemptCount, version + 1,
-            protectedWorkflowCheckpoint, goalAuthorityReference, nextEligibleAt, false);
+            protectedWorkflowCheckpoint, goalAuthorityReference, nextEligibleAt, false, externalGoal);
     }
 
     public DurableExecutionRecord withFencedWorkflowOutcome(String checkpoint, Instant now) {
-        if (status != ExecutionHandleStatus.PAUSED && status != ExecutionHandleStatus.CANCELLED)
+        if (status != ExecutionHandleStatus.PAUSED && status != ExecutionHandleStatus.CANCELLED && status != ExecutionHandleStatus.EXPIRED)
             throw new IllegalStateException("Receipt settlement requires an explicit control fence");
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
             idempotencyFingerprint, requestFingerprint, protectedRequest, protectedResult, status, failureReason,
             deadline, createdAt, now, completedAt, expiresAt, leaseOwner, leaseUntil, attemptCount, version + 1,
-            checkpoint, goalAuthorityReference, nextEligibleAt, goalExecution());
+            checkpoint, goalAuthorityReference, nextEligibleAt, goalExecution(), externalGoal);
     }
 
     public DurableExecutionRecord {
@@ -143,6 +175,10 @@ public record DurableExecutionRecord(
             "protectedRequest"
         );
         Objects.requireNonNull(status, "status is required");
+        if ((externalGoal && (goalAuthorityReference == null || goalAuthorityReference.isBlank()))
+            || (status == ExecutionHandleStatus.WAITING_EXTERNAL && (!externalGoal || leaseOwner != null
+                || nextEligibleAt != null || protectedWorkflowCheckpoint == null)))
+            throw new IllegalArgumentException("An external wait requires an unleased, bound goal checkpoint");
         failureReason = normalizeOptional(failureReason);
         Objects.requireNonNull(deadline, "deadline is required");
         Objects.requireNonNull(createdAt, "createdAt is required");
@@ -231,6 +267,8 @@ public record DurableExecutionRecord(
     ) {
         workerId = requireText(workerId, "workerId");
         Objects.requireNonNull(now, "now is required");
+        if (externalGoal && !claimable(now, Integer.MAX_VALUE))
+            throw new IllegalStateException("External goal is not eligible for a claim");
         Objects.requireNonNull(
             newLeaseUntil,
             "newLeaseUntil is required"
@@ -314,7 +352,8 @@ public record DurableExecutionRecord(
             protectedWorkflowCheckpoint,
             goalAuthorityReference,
             nextEligibleAt,
-            goalExecution() && isTerminal(newStatus) || goalNotificationPending
+            goalExecution() && isTerminal(newStatus) || goalNotificationPending,
+            externalGoal
         );
     }
 

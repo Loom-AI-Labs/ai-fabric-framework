@@ -16,8 +16,21 @@ public record WorkflowCheckpoint(String workId, String requestFingerprint, Strin
         this(workId, requestFingerprint, authorityFingerprint, definitionFingerprint, deadline, version, usage,
             steps, state, message, questions, stopCode, null);
     }
-    public enum State { RUNNING, YIELDED, PAUSED, COMPLETE, NEEDS_INPUT, UNSUPPORTED, CONFIRMATION_REQUIRED, STOPPED }
+    public enum State { RUNNING, YIELDED, WAITING_EXTERNAL, PAUSED, COMPLETE, NEEDS_INPUT, UNSUPPORTED, CONFIRMATION_REQUIRED, STOPPED }
     public enum Effect { DISPATCHING, EXECUTED, REJECTED, CONFIRMATION_REQUIRED, OUTCOME_UNKNOWN }
+    private static final String EXTERNAL_WAKE = "WORKFLOW_EXTERNAL_WAKE_REQUESTED";
+
+    /** The durable gateway writes this one-use marker atomically with the queued transition. */
+    public WorkflowCheckpoint requestExternalWake() {
+        if (goal == null || state != State.WAITING_EXTERNAL || externalWakeRequested())
+            throw new IllegalStateException("WORKFLOW_NOT_WAITING_EXTERNAL");
+        return new WorkflowCheckpoint(workId, requestFingerprint, authorityFingerprint, definitionFingerprint,
+            deadline, version + 1, usage, steps, state, null, List.of(), EXTERNAL_WAKE, goal);
+    }
+
+    public boolean externalWakeRequested() {
+        return state == State.WAITING_EXTERNAL && EXTERNAL_WAKE.equals(stopCode);
+    }
     public record Step(String operationId, String action, boolean write, Map<String, Object> parameters,
                        String parameterFingerprint, Effect effect, Map<String, Object> observation, String code) {
         public Step {

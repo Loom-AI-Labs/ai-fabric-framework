@@ -5,6 +5,7 @@ import ai.fabric.intent.action.ActionContext;
 import ai.fabric.intent.action.invocation.GovernedActionInvocationOutcome;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -49,6 +50,8 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         default boolean conversationalConfirmation() { return false; }
         /** Set only following an authenticated goal Resume control; never from model input. */
         default boolean resumeGoal() { return false; }
+        /** True only while this durable goal has a verified, pending external delegation. */
+        default boolean externalWaitingAllowed() { return false; }
         /** Current verified directive revision/references; never a new authority grant or replacement root input. */
         default Map<String, Object> directiveContext() { return Map.of(); }
         /** Set only after the normal pending-proposal lifecycle has accepted the caller's confirmation. */
@@ -59,6 +62,7 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         /** Validate an explicitly declared execution outcome using trusted receipts only. */
         default BoundedWorkflowRunner.CompletionFinding validateCompletion(WorkflowCheckpoint checkpoint) { return null; }
         default List<WorkflowDelegationProfile> delegatedProfiles() { return List.of(); }
+        default Optional<ConversationTeam> conversationTeam() { return Optional.empty(); }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
         /** Enforce delegated task/path/source scope on the actual proposed action, not just the root grant. */
         default void verifyDelegatedAction(WorkflowDelegation delegation, String action, Map<String, Object> parameters) {

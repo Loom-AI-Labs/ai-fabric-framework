@@ -10,6 +10,7 @@ import ai.fabric.execution.state.DurableExecutionRepository;
 import ai.fabric.execution.state.DurableExecutionSecurity;
 import ai.fabric.execution.state.DurableExecutionSubmissionPolicy;
 import ai.fabric.execution.state.DurableExecutionSubmissionPolicy.UnsupportedDurableExecutionException;
+import ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -119,24 +120,36 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
 
     @Override
     public ExecutionHandle submit(AIExecutionRequest<?> request) {
-        return submitPrepared(request, null);
+        return submitPrepared(request, null, false);
     }
 
     @Override public ExecutionHandle submitGoal(GoalExecutionRequest goal) {
         Objects.requireNonNull(goal);
         if (goalHost == null) return rejected(invocationId(), goal.request().deadline(), "DURABLE_GOAL_HOST_UNAVAILABLE");
+        if (goal.externalGoal() && !repository.supportsExternalGoals())
+            return rejected(invocationId(), goal.request().deadline(), "DURABLE_EXTERNAL_TRANSACTION_UNAVAILABLE");
         try {
             var prepared = Objects.requireNonNull(goalHost.prepareSubmission(goal));
             if (!sameIdentity(goal.request(), prepared) || prepared.conversationBinding() != null
+                || (goal.externalGoal() && !validExternalSubmission(goal.request(), prepared))
                 || prepared.trustedExecutionContext().subject() == null)
                 return rejected(invocationId(), goal.request().deadline(), "DURABLE_GOAL_AUTHORITY_INVALID");
-            return submitPrepared(prepared, goal.authorityReference());
+            return submitPrepared(prepared, goal.authorityReference(), goal.externalGoal());
         } catch (RuntimeException denied) {
             return rejected(invocationId(), goal.request().deadline(), "DURABLE_GOAL_AUTHORITY_INVALID");
         }
     }
 
-    private ExecutionHandle submitPrepared(AIExecutionRequest<?> request, String goalAuthority) {
+    private boolean validExternalSubmission(AIExecutionRequest<?> original, AIExecutionRequest<?> prepared) {
+        // Admission must pin a scoped machine grant, immutable input and a bounded, deduplicable run.
+        var context = prepared.trustedExecutionContext();
+        return context.source() != ExecutionSource.INTERACTIVE && context.tenantId() != null && context.deploymentId() != null
+            && prepared.idempotencyKey() != null && prepared.idempotencyKey().equals(original.idempotencyKey())
+            && original.deadline() != null && prepared.deadline() != null && !prepared.deadline().isAfter(original.deadline())
+            && security.sameFingerprint(security.canonicalHash(original.input()), security.canonicalHash(prepared.input()));
+    }
+
+    private ExecutionHandle submitPrepared(AIExecutionRequest<?> request, String goalAuthority, boolean externalGoal) {
         Objects.requireNonNull(request, "request is required");
         if (
             goalAuthority == null && request.trustedExecutionContext().source()
@@ -157,6 +170,8 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             );
             // Persist a narrowing precision shared by JDBC TIMESTAMP implementations.
             if (goalAuthority != null) deadline = deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            if (externalGoal && (!clock.instant().isBefore(deadline) || deadline.isAfter(request.deadline())))
+                return rejected(invocationId, deadline, "WORKFLOW_GOAL_DEADLINE");
             if (goalAuthority == null) submissionPolicy.validate(request, specialist);
             else if (!specialist.definition().executionProfile().workflowPolicy().goalMode())
                 throw new UnsupportedDurableExecutionException("WORKFLOW_GOAL_DISABLED", "The published profile does not enable goals.");
@@ -184,10 +199,10 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
                     request.trustedExecutionContext(),
                     request.idempotencyKey()
                 );
-            requestFingerprint = requestFingerprint(request, goalAuthority);
+            requestFingerprint = requestFingerprint(request, goalAuthority, externalGoal);
             protectedRequest = codec.protectRequest(
                 invocationId,
-                withDeadline(request, deadline), goalAuthority
+                withDeadline(request, deadline), goalAuthority, externalGoal
             );
         } catch (RuntimeException ex) {
             return rejected(
@@ -220,7 +235,7 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             now,
             retention
         );
-        if (goalAuthority != null) queued = queued.withGoalAuthority(goalAuthority);
+        if (goalAuthority != null) queued = queued.withGoalAuthority(goalAuthority, externalGoal);
         try {
             repository.create(queued);
         } catch (DurableExecutionRepository.DuplicateExecutionException ex) {
@@ -253,32 +268,51 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
         return handle(queued);
     }
 
+    @Override public boolean wakeExternal(String invocationId, TrustedExecutionContext context) {
+        Objects.requireNonNull(context);
+        if (goalHost == null || invocationId == null || invocationId.isBlank()) return false;
+        var committed = repository.commitExternal(invocationId, current -> {
+            if (current.status() != ExecutionHandleStatus.WAITING_EXTERNAL || !authorized(current, context)) return null;
+            Instant now = clock.instant();
+            if (!now.isBefore(current.deadline())) return fenceGoal(current, ExecutionHandleStatus.EXPIRED, now);
+            return externalWait(current, null, true, now);
+        });
+        if (committed.isEmpty()) return false;
+        var next = committed.get();
+        notifyHost(next);
+        if (next.status() != ExecutionHandleStatus.QUEUED) return false;
+        dispatch(invocationId);
+        // A rejected executor submission is still a committed wake, recoverable by the dispatcher.
+        return true;
+    }
+
+    private DurableExecutionRecord externalWait(DurableExecutionRecord current, String result, boolean wake, Instant now) {
+        var checkpoint = codec.unprotectWorkflowCheckpoint(current).orElseThrow(
+            () -> new SecurityException("DURABLE_EXTERNAL_CHECKPOINT_REQUIRED"));
+        if (checkpoint.state() != WorkflowCheckpoint.State.WAITING_EXTERNAL || checkpoint.goal() == null
+            || checkpoint.externalWakeRequested() || !checkpoint.deadline().equals(current.deadline()))
+            throw new SecurityException("DURABLE_EXTERNAL_CHECKPOINT_INVALID");
+        String encoded = wake ? codec.protectWorkflowCheckpoint(checkpoint.requestExternalWake())
+            : current.protectedWorkflowCheckpoint();
+        return current.externalWait(result, encoded, wake, now);
+    }
+
     @Override public boolean controlGoal(String invocationId, GoalExecutionControl command, TrustedExecutionContext context) {
         Objects.requireNonNull(command); Objects.requireNonNull(context);
         for (int attempt = 0; attempt < 3; attempt++) {
             var current = repository.findById(invocationId).orElse(null);
             if (current == null || !current.goalExecution() || current.terminal() || !authorized(current, context)) return false;
+            Instant now = clock.instant();
+            if (current.externalGoal() && !now.isBefore(current.deadline())) {
+                expireGoal(current, now);
+                return false;
+            }
             DurableExecutionRecord next;
             if (command == GoalExecutionControl.CANCEL || command == GoalExecutionControl.PAUSE) {
-                boolean cancelled = command == GoalExecutionControl.CANCEL;
-                String reason = cancelled ? "CANCELLED" : "GOAL_USER_PAUSED";
-                String protectedCheckpoint = current.protectedWorkflowCheckpoint();
-                var checkpoint = codec.unprotectWorkflowCheckpoint(current).orElse(null);
-                Map<String, Object> diagnostics = Map.of();
-                if (checkpoint != null) {
-                    var state = cancelled ? ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.State.STOPPED
-                        : ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.State.PAUSED;
-                    var controlled = new ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint(checkpoint.workId(), checkpoint.requestFingerprint(),
-                        checkpoint.authorityFingerprint(), checkpoint.definitionFingerprint(), checkpoint.deadline(), checkpoint.version() + 1,
-                        checkpoint.usage(), checkpoint.steps(), state, checkpoint.message(), checkpoint.questions(), reason, checkpoint.goal());
-                    protectedCheckpoint = codec.protectWorkflowCheckpoint(controlled);
-                    diagnostics = Map.of("workflow", Map.of("state", state.name(), "usage", checkpoint.usage(), "stopCode", reason));
-                }
-                var result = new AIExecutionResult<>(current.invocationId(), current.specialistId(), cancelled ? AIExecutionStatus.CANCELLED : AIExecutionStatus.PAUSED,
-                    null, java.util.List.of(), diagnostics, new AIExecutionFailure(reason, cancelled ? "Goal cancelled." : "Goal paused.", !cancelled),
-                    current.createdAt(), clock.instant());
-                next = current.controlled(cancelled ? ExecutionHandleStatus.CANCELLED : ExecutionHandleStatus.PAUSED,
-                    codec.protectResult(current, result), protectedCheckpoint, reason, clock.instant(), retention);
+                if (current.externalGoal() && command == GoalExecutionControl.PAUSE
+                    && current.status() == ExecutionHandleStatus.PAUSED) return false;
+                next = fenceGoal(current, command == GoalExecutionControl.CANCEL
+                    ? ExecutionHandleStatus.CANCELLED : ExecutionHandleStatus.PAUSED, now);
             }
             else {
                 if (current.status() != ExecutionHandleStatus.PAUSED || !clock.instant().isBefore(current.deadline())) return false;
@@ -292,6 +326,35 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             }
         }
         return false;
+    }
+
+    private DurableExecutionRecord fenceGoal(DurableExecutionRecord current, ExecutionHandleStatus status, Instant now) {
+        boolean pause = status == ExecutionHandleStatus.PAUSED;
+        boolean expired = status == ExecutionHandleStatus.EXPIRED;
+        String reason = expired ? "WORKFLOW_GOAL_DEADLINE" : pause ? "GOAL_USER_PAUSED" : "CANCELLED";
+        String protectedCheckpoint = current.protectedWorkflowCheckpoint();
+        var checkpoint = codec.unprotectWorkflowCheckpoint(current).orElse(null);
+        Map<String, Object> diagnostics = Map.of();
+        if (checkpoint != null) {
+            var state = pause ? WorkflowCheckpoint.State.PAUSED : WorkflowCheckpoint.State.STOPPED;
+            var controlled = new WorkflowCheckpoint(checkpoint.workId(), checkpoint.requestFingerprint(),
+                checkpoint.authorityFingerprint(), checkpoint.definitionFingerprint(), checkpoint.deadline(), checkpoint.version() + 1,
+                checkpoint.usage(), checkpoint.steps(), state, checkpoint.message(), checkpoint.questions(), reason, checkpoint.goal());
+            protectedCheckpoint = codec.protectWorkflowCheckpoint(controlled);
+            diagnostics = Map.of("workflow", Map.of("state", state.name(), "usage", checkpoint.usage(), "stopCode", reason));
+        }
+        var result = new AIExecutionResult<>(current.invocationId(), current.specialistId(),
+            expired ? AIExecutionStatus.DEADLINE_EXCEEDED : pause ? AIExecutionStatus.PAUSED : AIExecutionStatus.CANCELLED,
+            null, java.util.List.of(), diagnostics, new AIExecutionFailure(reason,
+                expired ? "Goal expired." : pause ? "Goal paused." : "Goal cancelled.", pause), current.createdAt(), now);
+        return current.controlled(status, codec.protectResult(current, result), protectedCheckpoint, reason, now, retention);
+    }
+
+    private boolean expireGoal(DurableExecutionRecord current, Instant now) {
+        var next = fenceGoal(current, ExecutionHandleStatus.EXPIRED, now);
+        if (!repository.compareAndSet(current, next)) return false;
+        notifyHost(next);
+        return true;
     }
 
     @Override public Optional<ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint> findWorkflowCheckpoint(
@@ -388,6 +451,10 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
         for (DurableExecutionRecord record :
             repository.findRecoverable(now, recoveryBatchSize)) {
             if (!now.isBefore(record.deadline())) {
+                if (record.externalGoal()) {
+                    if (expireGoal(record, now)) deadlines++;
+                    continue;
+                }
                 if (record.goalExecution()) {
                     repository.compareAndSet(record, record.goalTransition(ExecutionHandleStatus.PAUSED, record.protectedResult(),
                         "WORKFLOW_GOAL_DEADLINE", null, now, false));
@@ -490,12 +557,20 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
                 if (claimed.goalExecution()) {
                     if (goalHost == null) result = paused(claimed, "DURABLE_GOAL_HOST_UNAVAILABLE");
                     else {
-                        var claim = new GoalExecutionClaim(claimed.invocationId(), claimed.goalAuthorityReference(),
-                            claimed.leaseOwner(), claimed.deadline(), claimed.attemptCount(), "GOAL_RESUME_REQUESTED".equals(claimed.failureReason()));
+                        var claim = goalClaim(claimed);
+                        String inputHash = security.canonicalHash(request.input());
+                        if (claimed.externalGoal() && !security.sameFingerprint(claimed.requestFingerprint(),
+                            requestFingerprint(request, claim.authorityReference(), true)))
+                            throw new SecurityException("DURABLE_GOAL_INPUT_CONFLICT");
+                        if (claimed.externalGoal() && claimed.attemptCount() > 1 && !recoverInterruptedWait(claimed)) return;
                         result = goalHost.executeSegment(claim, request, restored -> {
-                            if (!sameIdentity(request, restored) || !security.sameFingerprint(security.canonicalHash(request.input()),
+                            if (!sameIdentity(request, restored) || !security.sameFingerprint(inputHash,
                                 security.canonicalHash(restored.input())) || restored.deadline() == null || restored.deadline().isAfter(claimed.deadline()))
                                 throw new SecurityException("DURABLE_GOAL_RESTORATION_CONFLICT");
+                            if (claimed.externalGoal() && (!claimed.deadline().equals(restored.deadline())
+                                || restored.conversationBinding() != null || !clock.instant().isBefore(claimed.deadline())
+                                || !ownsLease(claimed, repository.findById(invocationId).orElse(null))))
+                                throw new SecurityException("DURABLE_EXTERNAL_CLAIM_INVALID");
                             return runner.executeAssigned(claimed.invocationId(), restored);
                         });
                     }
@@ -515,6 +590,25 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             );
         }
         persistResult(claimed, result);
+    }
+
+    private boolean recoverInterruptedWait(DurableExecutionRecord claim) {
+        // RUNNING + an unmarked wait means the previous writer died before the cursor/park
+        // transaction. Re-evaluate the new host snapshot, never consume it by replaying an old wait.
+        var checkpoint = codec.unprotectWorkflowCheckpoint(claim).orElse(null);
+        if (checkpoint == null || checkpoint.state() != WorkflowCheckpoint.State.WAITING_EXTERNAL
+            || checkpoint.externalWakeRequested()) return true;
+        var encoded = codec.protectWorkflowCheckpoint(checkpoint.requestExternalWake());
+        return repository.commitExternal(claim.invocationId(), current -> {
+            if (!ownsLease(claim, current) || !clock.instant().isBefore(current.deadline())
+                || !Objects.equals(current.protectedWorkflowCheckpoint(), claim.protectedWorkflowCheckpoint())) return null;
+            return current.withWorkflowCheckpoint(encoded, clock.instant());
+        }).isPresent();
+    }
+
+    private GoalExecutionClaim goalClaim(DurableExecutionRecord record) {
+        return new GoalExecutionClaim(record.invocationId(), record.goalAuthorityReference(), record.leaseOwner(),
+            record.deadline(), record.attemptCount(), "GOAL_RESUME_REQUESTED".equals(record.failureReason()), record.externalGoal());
     }
 
     private boolean sameIdentity(AIExecutionRequest<?> original, AIExecutionRequest<?> restored) {
@@ -554,7 +648,7 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
                 return Optional.empty();
             }
             DurableExecutionRecord claimed = current.claimed(
-                workerId,
+                workerId + ":" + UUID.randomUUID(),
                 now,
                 now.plus(current.goalExecution() ? goalLeaseDuration(current) : leaseDuration)
             );
@@ -577,70 +671,100 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
         DurableExecutionRecord record,
         AIExecutionResult<?> result
     ) {
-        if (result.status() == AIExecutionStatus.WAITING_FOR_INPUT
+        if (result.status() == AIExecutionStatus.WAITING_EXTERNAL || result.status() == AIExecutionStatus.WAITING_FOR_INPUT
             || result.status() == AIExecutionStatus.CONFIRMATION_REQUIRED) {
             return failure(
                 record,
                 "DURABLE_CONTINUATION_UNSUPPORTED",
-                "Durable V1 jobs cannot wait for user input or confirmation.",
+                "This durable execution does not support the requested continuation.",
                 false
             );
         }
         return result;
     }
 
-    private void persistResult(
-        DurableExecutionRecord claimed,
-        AIExecutionResult<?> result
-    ) {
+    private boolean ownsLease(DurableExecutionRecord claimed, DurableExecutionRecord current) {
+        return current != null && current.status() == ExecutionHandleStatus.RUNNING
+            && Objects.equals(current.leaseOwner(), claimed.leaseOwner())
+            && current.attemptCount() == claimed.attemptCount() && current.leaseUntil() != null
+            && clock.instant().isBefore(current.leaseUntil());
+    }
+
+    private void persistResult(DurableExecutionRecord claimed, AIExecutionResult<?> result) {
         try {
-            // Step checkpoints can advance the record while it runs. Do not overwrite
-            // a newer worker, cancellation or terminal result when committing output.
-            DurableExecutionRecord latest = repository.findById(claimed.invocationId()).orElse(null);
-            if (latest == null || latest.status() != ExecutionHandleStatus.RUNNING
-                || !Objects.equals(latest.leaseOwner(), claimed.leaseOwner())
-                || latest.attemptCount() != claimed.attemptCount() || latest.leaseUntil() == null
-                || !clock.instant().isBefore(latest.leaseUntil())) return;
-            claimed = latest;
-            String protectedResult = codec.protectResult(claimed, result);
-            if (claimed.goalExecution() && (result.status() == AIExecutionStatus.YIELDED || result.status() == AIExecutionStatus.PAUSED
-                || result.status() == AIExecutionStatus.WAITING_FOR_INPUT || result.status() == AIExecutionStatus.CONFIRMATION_REQUIRED)) {
-                boolean yielded = result.status() == AIExecutionStatus.YIELDED;
-                Instant eligibleAt = clock.instant();
-                if (yielded && result.diagnostics().get("workflow") instanceof Map<?, ?> workflow
-                    && workflow.get("nextEligibleAt") instanceof String value) eligibleAt = Instant.parse(value);
-                String reason = result.failure() == null ? result.status().name() : result.failure().reason();
-                if (result.failure() == null && result.diagnostics().get("workflow") instanceof Map<?, ?> workflow
-                    && workflow.get("stopCode") instanceof String code) reason = code;
-                else if (result.failure() == null && result.diagnostics().get("workflow") instanceof Map<?, ?> workflow
-                    && "NEEDS_INPUT".equals(workflow.get("state"))) reason = "NEEDS_INPUT";
-                var next = claimed.goalTransition(yielded ? ExecutionHandleStatus.YIELDED : ExecutionHandleStatus.PAUSED,
-                    protectedResult, reason, yielded ? eligibleAt : null, clock.instant(), true);
-                if (repository.compareAndSet(claimed, next)) notifyHost(next);
-                return;
+            DurableExecutionRecord next;
+            if (claimed.externalGoal()) {
+                next = commitExternalResult(claimed, result).orElse(null);
+                if (next == null) return;
+            } else {
+                // Step checkpoints can advance the record while it runs.
+                var latest = repository.findById(claimed.invocationId()).orElse(null);
+                if (!ownsLease(claimed, latest)) return;
+                next = resultTransition(latest, result.status() == AIExecutionStatus.WAITING_EXTERNAL
+                    ? supportedResult(latest, result) : result);
+                if (!repository.compareAndSet(latest, next)) return;
             }
-            ExecutionHandleStatus status = handleStatus(result);
-            DurableExecutionRecord completed = claimed.completed(
-                status,
-                protectedResult,
-                result.failure() != null
-                    ? result.failure().reason()
-                    : null,
-                clock.instant(),
-                retention
-            );
-            if (!repository.compareAndSet(claimed, completed)) {
-                log.debug(
-                    "Durable execution {} completed after its state changed",
-                    claimed.invocationId()
-                );
-            } else notifyHost(completed);
+            notifyHost(next);
+            if (next.status() == ExecutionHandleStatus.QUEUED) dispatch(next.invocationId());
         } catch (RuntimeException ex) {
-            log.error(
-                "Durable execution {} result could not be persisted",
-                claimed.invocationId()
-            );
+            log.error("Durable execution {} result could not be persisted", claimed.invocationId());
         }
+    }
+
+    private Optional<DurableExecutionRecord> commitExternalResult(DurableExecutionRecord claimed, AIExecutionResult<?> result) {
+        try {
+            return repository.commitExternal(claimed.invocationId(), current -> {
+                if (!ownsLease(claimed, current)) return null;
+                Instant now = clock.instant();
+                if (!now.isBefore(current.deadline())) return fenceGoal(current, ExecutionHandleStatus.EXPIRED, now);
+                if (!current.invocationId().equals(result.invocationId()) || !current.specialistId().equals(result.specialistId()))
+                    throw new SecurityException("DURABLE_EXTERNAL_RESULT_MISMATCH");
+                if (result.status() == AIExecutionStatus.DENIED || goalHost == null)
+                    return resultTransition(current, result);
+                if (result.succeeded() && codec.unprotectWorkflowCheckpoint(current)
+                    .filter(c -> c.goal() != null && c.state() == WorkflowCheckpoint.State.COMPLETE).isEmpty())
+                    throw new SecurityException("DURABLE_EXTERNAL_COMPLETION_UNVERIFIED");
+                boolean pending = goalHost.beforeExternalCommit(goalClaim(claimed), result);
+                if (pending && result.status() != AIExecutionStatus.WAITING_EXTERNAL)
+                    throw new SecurityException("DURABLE_EXTERNAL_WAKE_CONFLICT");
+                var next = result.status() == AIExecutionStatus.WAITING_EXTERNAL
+                    ? externalWait(current, pending ? null : codec.protectResult(current, result), pending, now)
+                    : resultTransition(current, result);
+                // A delayed host callback must roll back its cursor/intents as well as the decision.
+                return ownsLease(claimed, current) && clock.instant().isBefore(current.deadline()) ? next : null;
+            });
+        } catch (SecurityException denied) {
+            // The host's transaction rolled back. Fence the same lease, never a replacement.
+            return repository.commitExternal(claimed.invocationId(), current -> {
+                if (!ownsLease(claimed, current)) return null;
+                Instant now = clock.instant();
+                if (!now.isBefore(current.deadline())) return fenceGoal(current, ExecutionHandleStatus.EXPIRED, now);
+                return resultTransition(current, new AIExecutionResult<>(current.invocationId(), current.specialistId(),
+                    AIExecutionStatus.DENIED, null, java.util.List.of(), Map.of(),
+                    new AIExecutionFailure("DURABLE_EXTERNAL_COMMIT_DENIED", "External goal commit denied.", false),
+                    current.createdAt(), now));
+            });
+        }
+    }
+
+    private DurableExecutionRecord resultTransition(DurableExecutionRecord current, AIExecutionResult<?> result) {
+        String protectedResult = codec.protectResult(current, result);
+        if (current.goalExecution() && (result.status() == AIExecutionStatus.YIELDED || result.status() == AIExecutionStatus.PAUSED
+            || result.status() == AIExecutionStatus.WAITING_FOR_INPUT || result.status() == AIExecutionStatus.CONFIRMATION_REQUIRED)) {
+            boolean yielded = result.status() == AIExecutionStatus.YIELDED;
+            Instant eligibleAt = clock.instant();
+            if (yielded && result.diagnostics().get("workflow") instanceof Map<?, ?> workflow
+                && workflow.get("nextEligibleAt") instanceof String value) eligibleAt = Instant.parse(value);
+            String reason = result.failure() == null ? result.status().name() : result.failure().reason();
+            if (result.failure() == null && result.diagnostics().get("workflow") instanceof Map<?, ?> workflow
+                && workflow.get("stopCode") instanceof String code) reason = code;
+            else if (result.failure() == null && result.diagnostics().get("workflow") instanceof Map<?, ?> workflow
+                && "NEEDS_INPUT".equals(workflow.get("state"))) reason = "NEEDS_INPUT";
+            return current.goalTransition(yielded ? ExecutionHandleStatus.YIELDED : ExecutionHandleStatus.PAUSED,
+                protectedResult, reason, yielded ? eligibleAt : null, clock.instant(), true);
+        }
+        return current.completed(handleStatus(result), protectedResult,
+            result.failure() != null ? result.failure().reason() : null, clock.instant(), retention);
     }
 
     private boolean terminalize(
@@ -756,18 +880,23 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             return security.sameFingerprint(
                 record.accessFingerprint(),
                 security.accessFingerprint(context)
-            );
+            ) && (!record.externalGoal() || codec.matchesExternalScopes(record, context));
         } catch (RuntimeException ex) {
             return false;
         }
     }
 
-    private String requestFingerprint(AIExecutionRequest<?> request, String goalAuthority) {
+    private String requestFingerprint(AIExecutionRequest<?> request, String goalAuthority, boolean externalGoal) {
         Map<String, Object> canonical = new LinkedHashMap<>();
         canonical.put("specialistId", request.specialistId().toString());
         canonical.put("input", request.input());
         canonical.put("conversationBinding", request.conversationBinding());
         if (goalAuthority != null) canonical.put("goalAuthority", goalAuthority);
+        if (externalGoal) {
+            canonical.put("externalGoal", true);
+            canonical.put("source", request.trustedExecutionContext().source().name());
+            canonical.put("scopes", request.trustedExecutionContext().grantedScopes().stream().sorted().toList());
+        }
         return security.canonicalHash(canonical);
     }
 

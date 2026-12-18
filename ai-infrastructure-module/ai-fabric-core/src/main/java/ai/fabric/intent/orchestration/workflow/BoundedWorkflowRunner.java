@@ -36,7 +36,7 @@ public final class BoundedWorkflowRunner {
                 throw new IllegalArgumentException("Invalid workflow completion finding");
         }
     }
-    public enum DecisionType { ACTION, DELEGATE, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
+    public enum DecisionType { ACTION, DELEGATE, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
     public record Decision(DecisionType type, String action, Map<String, Object> parameters,
                            String message, List<String> questions, WorkflowDelegation delegation) {
         public Decision(DecisionType type, String action, Map<String, Object> parameters, String message, List<String> questions) {
@@ -81,6 +81,8 @@ public final class BoundedWorkflowRunner {
         /** Optional host execution contract, not a semantic-confidence or wording check. */
         default CompletionFinding validateCompletion(WorkflowCheckpoint checkpoint) { return null; }
         default List<WorkflowDelegationProfile> delegatedProfiles() { return List.of(); }
+        default boolean delegationOnly() { return false; }
+        default boolean externalWaitingAllowed() { return false; }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
         default void verifyDelegatedAction(WorkflowDelegation delegation, String action, Map<String, Object> parameters) {
             throw new SecurityException("WORKFLOW_DELEGATED_ACTION_DENIED");
@@ -113,13 +115,15 @@ public final class BoundedWorkflowRunner {
             throw new IllegalArgumentException("WORKFLOW_REPLAY_CONFLICT");
         if (policy.goalMode() && ((found.state() == State.YIELDED
             && (found.goal().nextEligibleAt() == null || !now.isBefore(found.goal().nextEligibleAt())))
+            || found.externalWakeRequested()
             || (resume && (found.state() == State.PAUSED || found.state() == State.NEEDS_INPUT)))) {
             if (!now.isBefore(found.deadline())) return persist(found, found.usage(), found.steps(), State.PAUSED,
                 found.message(), found.questions(), "WORKFLOW_GOAL_DEADLINE");
             var progress = found.goal().nextSegment(now, earlier(found.deadline(), now.plus(policy.timeout())), found.usage());
-            if (resume) progress = new WorkflowGoalProgress(progress.segmentNumber(), progress.segmentStartedAt(),
+            if (resume && !found.externalWakeRequested()) progress = new WorkflowGoalProgress(progress.segmentNumber(), progress.segmentStartedAt(),
                 progress.segmentDeadline(), progress.segmentStartUsage(), null, 0, 0, progress.activeDelegation(), progress.recentFailures());
-            found = persist(found, found.usage(), found.steps(), State.RUNNING, found.message(), found.questions(), found.stopCode(), progress);
+            found = persist(found, found.usage(), found.steps(), State.RUNNING, found.message(), found.questions(),
+                found.externalWakeRequested() ? null : found.stopCode(), progress);
         }
         if (policy.goalMode() && found.state() == State.COMPLETE
             && (found.usage().minus(found.goal().segmentStartUsage()).modelCalls() >= policy.maxModelCalls()
@@ -231,6 +235,12 @@ public final class BoundedWorkflowRunner {
                     continue;
                 }
                 allowance.verify(); store.verifyLease(request.workId()); actions.verifyAuthority(request);
+                if (decision.type() == DecisionType.WAIT_EXTERNAL) {
+                    // Only a trusted root with an actual pending job can release its durable lease.
+                    if (!policy.goalMode() || delegation != null || actions.delegationOnly() || !actions.externalWaitingAllowed())
+                        return persist(current.get(), allowance.usage(), steps, State.STOPPED, null, List.of(), "WORKFLOW_EXTERNAL_WAIT_DENIED");
+                    return persist(current.get(), allowance.usage(), steps, State.WAITING_EXTERNAL, null, List.of(), null);
+                }
                 if (decision.type() == DecisionType.COMPLETE) {
                     var finding = delegation == null ? actions.validateCompletion(current.get())
                         : actions.validateDelegatedCompletion(current.get(), delegation.task());
@@ -278,6 +288,8 @@ public final class BoundedWorkflowRunner {
                     };
                     return persist(current.get(), allowance.usage(), steps, state, decision.message(), decision.questions(), null);
                 }
+                if (profile == null && actions.delegationOnly())
+                    throw new SecurityException("WORKFLOW_DIRECT_ACTION_DENIED");
                 if (profile != null && !profile.allowedActions().contains(decision.action()))
                     throw new SecurityException("WORKFLOW_DELEGATED_ACTION_DENIED");
                 if (delegation != null) actions.verifyDelegatedAction(delegation.task(), decision.action(), decision.parameters());

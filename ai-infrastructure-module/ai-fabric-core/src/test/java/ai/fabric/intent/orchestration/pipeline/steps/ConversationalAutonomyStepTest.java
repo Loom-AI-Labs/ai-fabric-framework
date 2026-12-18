@@ -79,6 +79,47 @@ class ConversationalAutonomyStepTest {
     void action(String name) { decisions.add("{\"type\":\"ACTION\",\"action\":\"" + name + "\",\"parameters\":{}}"); }
     void complete() { decisions.add("{\"type\":\"COMPLETE\",\"message\":\"The requested result is ready.\"}"); }
 
+    void team() {
+        admission.bindTeam(new ConversationTeam("hash", "Coordinate changes.", List.of(
+            new ConversationTeam.Member(new WorkflowDelegationProfile("writer", "h1", "Save requested changes.",
+                List.of("save", "lookup")), "Change a draft"),
+            new ConversationTeam.Member(new WorkflowDelegationProfile("reader", "h2", "Read only.",
+                List.of("lookup")), "Explain saved state"))));
+    }
+    void delegate(String id) {
+        decisions.add("{\"type\":\"DELEGATE\",\"delegation\":{\"profileId\":\"" + id + "\",\"task\":\"Help with request\"}}");
+    }
+    @Test void publishedTeamReturnsToManagerWithOneWriteReceipt() throws Exception {
+        var save = handler("save", true);
+        when(save.executeAction(anyMap(), any())).thenReturn(ActionResult.builder().success(true)
+            .data(ActionPayload.object(Map.of("receipt", "r1"))).build());
+        handler("lookup", false); team();
+        delegate("writer"); action("save"); complete(); complete();
+        var result = workflow.process(admission.process(context())).getIntentResult();
+        verify(save, times(1)).executeAction(anyMap(), any());
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(calls).hasSize(4);
+        assertThat(mapper.readTree(calls.getFirst().getPrompt()).path("actions").size()).isZero();
+        assertThat(calls.getFirst().getPrompt()).contains("Change a draft").doesNotContain("Save requested changes.");
+        assertThat(calls.get(1).getPrompt()).doesNotContain("delegatedProfiles");
+        assertThat(calls.getLast().getPrompt()).contains("r1");
+    }
+    @Test void directManagerOrReadSpecialistCannotWrite() {
+        var save = handler("save", true); handler("lookup", false); team();
+        action("save"); assertThat(workflow.process(admission.process(context())).getIntentResult().isSuccess()).isFalse();
+        delegate("reader"); action("save");
+        assertThat(workflow.process(admission.process(context())).getIntentResult().isSuccess()).isFalse();
+        verify(save, never()).executeAction(anyMap(), any());
+    }
+    @Test void callerWriteCeilingNarrowsThePublishedTeam() {
+        settings.getAutonomy().setMaxWritesPerSegment(0);
+        handler("save", true); handler("lookup", false); team();
+        var authority = admission.process(context()).getOrchestrationContext().getWorkflowExecution().authority();
+        assertThat(authority.delegatedProfiles()).allSatisfy(p -> assertThat(p.allowedActions()).containsExactly("lookup"));
+        assertThatThrownBy(() -> authority.verifyDelegation(new WorkflowDelegation("reader", "inspect",
+            List.of("unowned"), List.of()))).isInstanceOf(SecurityException.class);
+    }
+
     @Test void disabledIsExactNoInferenceParity() {
         settings.getAutonomy().setEnabled(false); var input = context();
         assertThat(admission.process(input)).isSameAs(input); verifyNoInteractions(core);

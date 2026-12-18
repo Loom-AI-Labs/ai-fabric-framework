@@ -4,6 +4,7 @@ public enum ExecutionHandleStatus {
     QUEUED,
     RUNNING,
     YIELDED,
+    WAITING_EXTERNAL,
     PAUSED,
     WAITING_FOR_INPUT,
     SUCCEEDED,

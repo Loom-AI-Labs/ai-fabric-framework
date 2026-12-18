@@ -22,9 +22,53 @@ class GoalWorkflowRunnerTest {
         new WorkflowGoalPolicy(true, Duration.ofHours(1), Duration.ZERO, 8, 4, List.of("api@1"))); }
     Decision action(int value) { return new Decision(DecisionType.ACTION, "write", Map.of("value", value), null, null); }
     Decision done() { return new Decision(DecisionType.COMPLETE, null, null, "Saved", null); }
+    Decision waitExternal() { return new Decision(DecisionType.WAIT_EXTERNAL, null, null, null, null); }
     BoundedWorkflowRunnerTest.Fixture actions() { return new BoundedWorkflowRunnerTest.Fixture() {
         public String fingerprint(Map<String, Object> parameters) { return parameters.toString(); }
     }; }
+
+    @Test void waitRequiresTrustedPendingDelegationAndCannotBeSynthesizedFromText() {
+        var refused = runner.run(request, policy(), (c, a) -> waitExternal(), actions());
+        assertThat(refused.state()).isEqualTo(State.STOPPED);
+        assertThat(refused.stopCode()).isEqualTo("WORKFLOW_EXTERNAL_WAIT_DENIED");
+        var authorized = new BoundedWorkflowRunnerTest.Fixture() {
+            public boolean externalWaitingAllowed() { return true; }
+        };
+        var ordinary = new WorkflowPolicy(true, 4, 3, 4, 2, Duration.ofSeconds(120));
+        var bounded = new BoundedWorkflowRunner(new BoundedWorkflowRunnerTest.Store(), clock);
+        assertThat(bounded.run(request, ordinary, (c, a) -> waitExternal(), authorized).state()).isEqualTo(State.STOPPED);
+        var text = new BoundedWorkflowRunner(new BoundedWorkflowRunnerTest.Store(), clock);
+        assertThat(text.run(request, policy(), (c, a) -> new Decision(DecisionType.NEEDS_INPUT, null, null,
+            "WAIT_EXTERNAL", List.of("WAIT_EXTERNAL")), authorized).state()).isEqualTo(State.NEEDS_INPUT);
+    }
+
+    @Test void externalWaitKeepsReceiptsAndOnlyTheProtectedWakeStartsOneNewSegment() {
+        var actions = new BoundedWorkflowRunnerTest.Fixture() {
+            public boolean externalWaitingAllowed() { return true; }
+        };
+        var parked = runner.run(request, policy(), (c, a) -> {
+            a.modelCall();
+            return c.steps().isEmpty() ? action(1) : waitExternal();
+        }, actions);
+        assertThat(parked.state()).isEqualTo(State.WAITING_EXTERNAL);
+        assertThat(parked.goal().nextEligibleAt()).isNull();
+        Planner noInference = (c, a) -> { throw new AssertionError("not woken"); };
+        assertThat(runner.run(request, policy(), noInference, actions)).isEqualTo(parked);
+        assertThat(runner.resumeGoal(request, policy(), noInference, actions)).isEqualTo(parked);
+        assertThat(store.compareAndSet(parked, parked.requestExternalWake())).isTrue();
+        var resumed = runner.run(request, policy(), (c, a) -> {
+            a.modelCall();
+            assertThat(c.externalWakeRequested()).isFalse();
+            return waitExternal();
+        }, actions);
+        assertThat(resumed.state()).isEqualTo(State.WAITING_EXTERNAL);
+        assertThat(resumed.goal().segmentNumber()).isEqualTo(2);
+        assertThat(resumed.usage().modelCalls()).isEqualTo(3);
+        assertThat(resumed.steps()).isEqualTo(parked.steps());
+        assertThat(resumed.deadline()).isEqualTo(parked.deadline());
+        assertThat(runner.run(request, policy(), noInference, actions)).isEqualTo(resumed);
+        assertThat(actions.dispatched).containsExactly("work:step:1");
+    }
 
     @Test void continuesBeyondTwoCorrectionsThreeWritesAndSixteenCallsWithoutResettingUsageOrIds() {
         var actions = actions(); var calls = new AtomicInteger();
