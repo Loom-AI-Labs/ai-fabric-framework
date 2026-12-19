@@ -1,7 +1,20 @@
 # Goal Execution Contract (010.76)
 
-Implementation contract for Runtime integration. Unreleased local development
-version 0.8.70; no tag, publication, deployment or infrastructure change.
+Implementation contract for Runtime integration.
+
+## External waits (0.8.75)
+
+External goals are opt-in. Apply the additive external-goal SQL migration to
+existing execution stores before enabling them. Use a registered host and a
+repository supporting atomic execution and journal updates. Ordinary gateways
+refuse `wakeExternal` with `DURABLE_EXTERNAL_WAIT_UNAVAILABLE`. Repositories
+without this capability report `supportsExternalGoals() == false` and refuse
+`commitExternal` with `DURABLE_EXTERNAL_TRANSACTION_UNAVAILABLE`. Never replace
+either operation with a new invocation or an in-memory fallback.
+
+Only wake the original waiting execution after validating the event and its
+authority. Restore the same identity, scope, deadline and cumulative usage.
+Treat external observations as data, not authority to perform a new action.
 
 ## Core
 

@@ -1,6 +1,7 @@
 package ai.fabric.execution.gateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -210,6 +211,18 @@ class DurableAIExecutionGatewayTest {
         assertThat(snapshot.result().status()).isEqualTo(AIExecutionStatus.PAUSED);
         assertThat(repository.findById(accepted.invocationId()).orElseThrow().goalAuthorityReference()).isEqualTo("authority");
         verify(runner, never()).executeAssigned(anyString(), any());
+    }
+
+    @Test
+    void externalWorkNeverFallsBackToAnOrdinaryGatewayOrNonTransactionalStore() {
+        var gateway = mock(AIExecutionGateway.class, org.mockito.Answers.CALLS_REAL_METHODS);
+        var store = mock(DurableExecutionRepository.class, org.mockito.Answers.CALLS_REAL_METHODS);
+        assertThat(store.supportsExternalGoals()).isFalse();
+        assertThatThrownBy(() -> gateway.wakeExternal("run", context("owner", "account-42")))
+            .isInstanceOf(UnsupportedOperationException.class).hasMessage("DURABLE_EXTERNAL_WAIT_UNAVAILABLE");
+        assertThatThrownBy(() -> store.commitExternal("run", record -> {
+            throw new AssertionError("Unsupported repository executed the transition");
+        })).isInstanceOf(UnsupportedOperationException.class).hasMessage("DURABLE_EXTERNAL_TRANSACTION_UNAVAILABLE");
     }
 
     private final class ExternalHost implements DurableGoalExecutionHost {

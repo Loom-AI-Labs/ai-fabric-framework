@@ -29,6 +29,11 @@ allowed_unsupported_operations = {
     # Ordinary/ephemeral gateways cannot grant durable goal authority or fall back to memory.
     "ai-infrastructure-module/ai-fabric-execution/src/main/java/ai/fabric/execution/gateway/AIExecutionGateway.java": [
         "DURABLE_GOAL_HOST_UNAVAILABLE",
+        "DURABLE_EXTERNAL_WAIT_UNAVAILABLE",
+    ],
+    # A store without an atomic journal + execution commit cannot accept external work.
+    "ai-infrastructure-module/ai-fabric-execution/src/main/java/ai/fabric/execution/state/DurableExecutionRepository.java": [
+        "DURABLE_EXTERNAL_TRANSACTION_UNAVAILABLE",
     ],
     "ai-infrastructure-module/ai-fabric-core/src/main/java/ai/fabric/rag/source/SearchSource.java": [
         "Source does not support lexical retrieval",
