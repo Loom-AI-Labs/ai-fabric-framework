@@ -163,13 +163,6 @@ public class ActionConnectorExecutor {
             }
         }
 
-        var orchestration = context == null ? null : context.orchestrationContext();
-        var workflow = orchestration == null ? null : orchestration.getWorkflowExecution();
-        if (!accessMode.isReadOnly() && workflow != null && workflow.authority() instanceof WorkflowWriteBinding binding
-            && binding.requiresWriteBinding()) {
-            if (isMcpToolAction(actionConfig)) return blockedWrite();
-            return boundWrite(actionId, params, workflow, orchestration.getWorkflowOperationId(), false);
-        }
         boolean mcpToolAction = isMcpToolAction(actionConfig);
         boolean connectorDispatchedMcpAction;
         try {
@@ -279,85 +272,6 @@ public class ActionConnectorExecutor {
         }
 
         return failure(ERROR_SERVICE_UNAVAILABLE, "Connector service is unavailable.");
-    }
-
-    public ActionResult lookupWrite(String actionId, String operationId,
-                                    ai.fabric.intent.orchestration.workflow.WorkflowExecution workflow) {
-        return boundWrite(actionId, Map.of(), workflow, operationId, true);
-    }
-
-    // The durable reservation is the only authority for a write. Never use trace fields
-    // or customer parameters as a permit, and never apply transport retries here.
-    private ActionResult boundWrite(String actionId, Map<String, Object> params,
-                                    ai.fabric.intent.orchestration.workflow.WorkflowExecution workflow,
-                                    String operation, boolean lookup) {
-        String url;
-        String body;
-        WorkflowWriteBinding.Permit permit;
-        Map<String, String> headers = new LinkedHashMap<>();
-        try {
-            if (workflow == null || !(workflow.authority() instanceof WorkflowWriteBinding binding)
-                || !binding.requiresWriteBinding() || workflow.request().previewOnly()) return blockedWrite();
-            String work = workflow.request().workId();
-            workflow.checkpoints().verifyLease(work);
-            binding.verify(workflow.request());
-            var checkpoint = workflow.checkpoints().find(work).orElseThrow();
-            var step = checkpoint.steps().getLast();
-            if (!work.equals(checkpoint.workId()) || !step.write() || !step.action().equals(actionId)
-                || !step.operationId().equals(operation)
-                || step.effect() != ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.Effect.DISPATCHING
-                    && !(lookup && step.effect() == ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.Effect.OUTCOME_UNKNOWN))
-                return blockedWrite();
-            url = buildExecuteUrl();
-            String parameters = writeJson(params == null ? Map.of() : params);
-            permit = binding.authorizeWrite(actionId, operation, url, lookup, parameters);
-            if (permit == null || !StringUtils.hasText(permit.reference()) || permit.reference().length() > 8192
-                || !StringUtils.hasText(permit.logicalKey()) || permit.expiresAt().isAfter(checkpoint.deadline())) return blockedWrite();
-            // Preserve the exact parameter encoding for proof verification across different JSON libraries.
-            body = writeJson(Map.of("idempotencyKey", permit.logicalKey(),
-                "workflowInvocation", Map.of("action", actionId, "reference", permit.reference(), "parameters", parameters, "lookup", lookup)));
-            buildHeaders(body).forEach((key, values) -> headers.put(key, values.getFirst()));
-            workflow.checkpoints().verifyLease(work);
-            binding.verify(workflow.request());
-            if (!clock.instant().isBefore(permit.expiresAt())) return blockedWrite();
-        } catch (RuntimeException denied) {
-            return blockedWrite();
-        }
-        try {
-            var response = outboundHttpExecutor.execute(new OutboundHttpExecutionRequest(url, HttpMethod.POST,
-                headers, body, properties.getConnectTimeout(), properties.getReadTimeout()));
-            if (response == null || response.statusCode() != 200) throw new WorkflowWriteBinding.Indeterminate();
-            var json = objectMapper.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .readTree(response.body());
-            var proof = json.path("workflowDisposition");
-            if (!permit.logicalKey().equals(proof.path("operation").textValue()) || !json.path("success").isBoolean())
-                throw new WorkflowWriteBinding.Indeterminate();
-            String state = proof.path("state").textValue();
-            String receipt = proof.path("receipt").textValue();
-            if ("EXECUTED".equals(state) && json.path("success").booleanValue()
-                && receipt != null && receipt.matches("[A-Za-z0-9._:-]{1,128}") && !permit.reference().equals(receipt))
-                return ActionResult.builder().success(true).message("Operation confirmed.")
-                    .data(ActionObjectPayload.of(Map.of("receipt", receipt, "operationId", operation, "status", state))).build();
-            if (!lookup && !json.path("success").booleanValue() && receipt == null) {
-                if ("NOT_DISPATCHED".equals(state)) return blockedWrite();
-                if ("REJECTED".equals(state)) {
-                    String field = proof.path("invalidField").textValue();
-                    if (field != null && field.matches("[A-Za-z][A-Za-z0-9_.]{0,63}") && params != null && params.containsKey(field))
-                        return ActionResult.builder().success(false).errorCode("WORKFLOW_INPUT_REJECTED")
-                            .message("Receiver rejected an input without committing.")
-                            .data(ActionObjectPayload.of(Map.of("invalidField", field, "committed", false))).build();
-                    return failure("WORKFLOW_WRITE_REJECTED", "The receiver rejected the operation.");
-                }
-            }
-        } catch (Exception unknown) {
-            // Do not propagate connector content, exception text, or the opaque reference.
-            throw new WorkflowWriteBinding.Indeterminate();
-        }
-        throw new WorkflowWriteBinding.Indeterminate();
-    }
-
-    private ActionResult blockedWrite() {
-        return failure("WORKFLOW_WRITE_NOT_DISPATCHED", "The protected operation could not be dispatched.");
     }
 
     private boolean needsIdempotency(ActionAccessMode accessMode) {
