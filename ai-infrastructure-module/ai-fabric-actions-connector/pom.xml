@@ -12,16 +12,26 @@
     </parent>
 
     <artifactId>ai-fabric-actions-connector</artifactId>
+    <version>0.8.75-background.1</version>
     <packaging>jar</packaging>
 
     <name>AI Fabric Actions Connector Module</name>
     <description>Optional connector-backed actions support (Customer Connector API + file-based action catalogs).</description>
 
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.github.loom-ai-labs</groupId>
+                <artifactId>ai-fabric-curated-default</artifactId>
+                <version>${project.parent.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
     <dependencies>
         <dependency>
             <groupId>io.github.loom-ai-labs</groupId>
             <artifactId>ai-fabric-core</artifactId>
-            <version>${project.version}</version>
+            <version>${project.parent.version}</version>
         </dependency>
 
         <dependency>
