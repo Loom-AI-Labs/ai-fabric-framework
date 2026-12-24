@@ -100,6 +100,65 @@ class ManagedTeamWorkflowTest {
         assertThat(host.dispatched).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {3, 10, 50})
+    void localCatalogueKeepsAllVisibleActionsAndRechecksDescriptions(int count) {
+        var authority = mock(WorkflowExecution.Authority.class);
+        when(authority.requestRevision()).thenReturn("0");
+        var visible = new ArrayList<AIActionMetaData>();
+        for (int i = 0; i < count; i++) visible.add(AIActionMetaData.builder()
+            .name(i == 0 ? "read" : "other" + i).description("Order lookup")
+            .accessMode(ActionAccessMode.READ).parameters(Map.of("key", "details-" + i)).build());
+        var describe = new Decision(DecisionType.DESCRIBE_ACTIONS, null, Map.of("names", List.of("read")), null, null);
+        var inner = script(describe, done("child"), done("reviewed"));
+        var result = runner.run(request, quick, (work, allowance) -> {
+            var input = new LinkedHashMap<String, Object>();
+            view.populate(input, work, authority, visible);
+            if (work.activeDelegation() == null) {
+                assertThat((List<?>)input.get("actions")).isEmpty();
+                assertThat(input).doesNotContainKeys("definitions", "schemaDiscovery");
+            } else {
+                assertThat((List<?>)input.get("actions")).hasSize(count);
+                if (!input.containsKey("schemaDiscovery")) {
+                    assertThat(count).isLessThanOrEqualTo(12);
+                    assertThat((List<?>)input.get("actions")).allMatch(AIActionMetaData.class::isInstance);
+                } else if (work.steps().getLast().discovery()) {
+                    assertThat(input.get("definitions")).isEqualTo(List.of(visible.getFirst()));
+                    var revoked = new LinkedHashMap<String, Object>();
+                    view.populate(revoked, work, authority, visible.subList(1, count));
+                    assertThat(revoked.toString()).doesNotContain("details-0");
+                    assertThat((List<?>)revoked.get("definitions")).isEmpty();
+                } else {
+                    assertThat((List<?>)input.get("definitions")).isEmpty();
+                }
+            }
+            return inner.next(work, allowance);
+        }, host);
+        assertThat(result.message()).isEqualTo("reviewed");
+        assertThat(host.dispatched).isEmpty();
+    }
+
+    @Test void oversizedActionRemainsVisibleWithoutSendingTruncatedParameters() {
+        var authority = mock(WorkflowExecution.Authority.class);
+        when(authority.requestRevision()).thenReturn("0");
+        var action = AIActionMetaData.builder().name("read").description("Read orders")
+            .accessMode(ActionAccessMode.READ).parameters(Map.of("key", "schema".repeat(10000))).build();
+        var describe = new Decision(DecisionType.DESCRIBE_ACTIONS, null, Map.of("names", List.of("read")), null, null);
+        var inner = script(describe, done("child"), done("reviewed"));
+        var result = runner.run(request, quick, (work, allowance) -> {
+            if (work.activeDelegation() != null && work.steps().getLast().discovery()) {
+                var input = new LinkedHashMap<String, Object>();
+                view.populate(input, work, authority, List.of(action));
+                assertThat((List<?>)input.get("actions")).hasSize(1);
+                assertThat(input.get("definitionsNotLoaded")).isEqualTo(List.of("read"));
+                assertThat(input.toString()).doesNotContain("schemaschema");
+            }
+            return inner.next(work, allowance);
+        }, host);
+        assertThat(result.message()).isEqualTo("reviewed");
+        assertThat(host.dispatched).isEmpty();
+    }
+
     @Test void lostReplyResumesChildThenReviewsWithoutReplayingWrite() {
         host.loseReply = true;
         var stopped = runner.run(request, goal, script(write()),host);
