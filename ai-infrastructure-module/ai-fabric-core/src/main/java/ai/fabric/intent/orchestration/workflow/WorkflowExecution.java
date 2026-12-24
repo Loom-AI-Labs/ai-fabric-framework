@@ -3,6 +3,7 @@ package ai.fabric.intent.orchestration.workflow;
 import ai.fabric.intent.action.AIActionMetaData;
 import ai.fabric.intent.action.ActionContext;
 import ai.fabric.intent.action.invocation.GovernedActionInvocationOutcome;
+import ai.fabric.intent.orchestration.control.OrchestrationTurnGuard;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -57,6 +58,11 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         /** Set only after the normal pending-proposal lifecycle has accepted the caller's confirmation. */
         default boolean resumeConfirmedReceipt() { return false; }
         void verify(BoundedWorkflowRunner.Request request);
+        /** Return only the exact turn guard synchronously checked by this verification, never a cached decision. */
+        default OrchestrationTurnGuard verifyAndGetGuard(BoundedWorkflowRunner.Request request) {
+            verify(request);
+            return null;
+        }
         String fingerprint(Map<String, Object> parameters);
         BoundedWorkflowRunner.Outcome reconcile(WorkflowCheckpoint.Step step);
         /** Validate an explicitly declared execution outcome using trusted receipts only. */

@@ -8,6 +8,7 @@ import ai.fabric.dto.AIGenerationRequest;
 import ai.fabric.dto.AIGenerationResponse;
 import ai.fabric.intent.action.*;
 import ai.fabric.intent.orchestration.OrchestrationContext;
+import ai.fabric.intent.orchestration.control.OrchestrationTurnGuard;
 import ai.fabric.intent.orchestration.OrchestrationResultType;
 import ai.fabric.intent.orchestration.capability.EffectiveCapabilityProfile;
 import ai.fabric.intent.orchestration.pipeline.PipelineContext;
@@ -81,6 +82,35 @@ class BoundedWorkflowStepTest {
         assertThat(result.isSuccess()).isTrue(); assertThat(saves.get()).isEqualTo(1);
         assertThat(result.getData()).containsKey("workflow");
         assertThat(store.value.usage().modelCalls()).isEqualTo(2);
+    }
+    @Test void sameGuardRunsOnceAtEachBoundaryNotOncePerWorkflow() {
+        var guard = mock(OrchestrationTurnGuard.class);
+        context.getOrchestrationContext().setOrchestrationTurnGuard(guard);
+        var boundaries = new AtomicInteger();
+        when(authority.verifyAndGetGuard(any())).thenAnswer(call -> {
+            boundaries.incrementAndGet();
+            guard.verifyBeforeOrchestration();
+            return guard;
+        });
+        replies.add("{\"type\":\"COMPLETE\",\"message\":\"Done.\"}");
+        assertThat(step.process(context).getIntentResult().isSuccess()).isTrue();
+        assertThat(boundaries.get()).isGreaterThan(1);
+        verify(guard, times(boundaries.get())).verifyBeforeOrchestration();
+    }
+    @Test void aDifferentTurnGuardStillBlocksPlanning() {
+        var guard = mock(OrchestrationTurnGuard.class);
+        context.getOrchestrationContext().setOrchestrationTurnGuard(guard);
+        when(authority.verifyAndGetGuard(any())).thenReturn(mock(OrchestrationTurnGuard.class));
+        doThrow(new SecurityException("revoked")).when(guard).verifyBeforeOrchestration();
+        assertThatThrownBy(() -> step.process(context)).isInstanceOf(SecurityException.class);
+        verifyNoInteractions(core);
+        assertThat(saves.get()).isZero();
+    }
+    @Test void ordinaryAuthorityStillVerifiesOnEveryBoundary() {
+        when(authority.verifyAndGetGuard(any())).thenCallRealMethod();
+        replies.add("{\"type\":\"COMPLETE\",\"message\":\"Done.\"}");
+        assertThat(step.process(context).getIntentResult().isSuccess()).isTrue();
+        verify(authority, atLeast(2)).verify(any());
     }
     @Test void absentBindingLeavesOrdinaryChatUnchangedWithoutInference() {
         context.getOrchestrationContext().setWorkflowExecution(null);

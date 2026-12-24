@@ -58,9 +58,9 @@ public class BoundedWorkflowStep implements PipelineStep {
         var pinnedTargets = new LinkedHashMap<String, ActionTargetRef>();
         var actions = new BoundedWorkflowRunner.Actions() {
             public void verifyAuthority(BoundedWorkflowRunner.Request request) {
-                authority.verify(request);
-                if (orchestration.getOrchestrationTurnGuard() != null)
-                    orchestration.getOrchestrationTurnGuard().verifyBeforeOrchestration();
+                var verified = authority.verifyAndGetGuard(request);
+                var current = orchestration.getOrchestrationTurnGuard();
+                if (current != null && current != verified) current.verifyBeforeOrchestration();
             }
             public boolean isWrite(String name) {
                 var metadata = registry.findMetadata(name).orElseThrow(() -> new IllegalArgumentException("WORKFLOW_ACTION_NOT_REGISTERED"));
