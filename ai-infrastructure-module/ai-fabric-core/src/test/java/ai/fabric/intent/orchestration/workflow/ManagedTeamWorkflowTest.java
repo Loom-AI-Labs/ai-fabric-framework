@@ -74,6 +74,46 @@ class ManagedTeamWorkflowTest {
         assertThat(host.dispatched).containsExactly("work:step:2");
     }
 
+    @ParameterizedTest @ValueSource(booleans={false,true})
+    void approvedHistoryRequiresParticipantDiscoveryAndNeverBecomesJournalContent(boolean background) throws Exception {
+        var authority = mock(WorkflowExecution.Authority.class);
+        when(authority.requestRevision()).thenReturn("0");
+        var read = new Decision(DecisionType.READ_HISTORY, null, Map.of("otherConversation", "ignored"), null, null);
+        var inner = script(read, handBack(), policy(), done("policy answer"), read, done("reviewed"));
+        var seen = new ArrayList<Boolean>();
+        var result = runner.run(request, background ? goal : quick, (work, allowance) -> {
+            var input = new LinkedHashMap<String, Object>();
+            input.put("history", List.of("prior-private-value"));
+            view.populate(input, work, authority, List.of());
+            seen.add(input.containsKey("history"));
+            assertThat(input.containsKey("historyAvailable")).isNotEqualTo(input.containsKey("history"));
+            return inner.next(work, allowance);
+        }, host);
+        assertThat(result.state()).isEqualTo(State.COMPLETE);
+        assertThat(seen).containsExactly(false, true, false, false, false, true);
+        assertThat(result.usage().actions()).isEqualTo(4);
+        assertThat(host.dispatched).isEmpty();
+        String journal = mapper.writeValueAsString(result);
+        assertThat(journal).doesNotContain("prior-private-value", "otherConversation");
+        var resumed = mapper.readValue(journal, WorkflowCheckpoint.class);
+        var input = new LinkedHashMap<String, Object>();
+        input.put("history", List.of("current projection"));
+        view.populate(input, resumed, authority, List.of());
+        assertThat(input.get("history")).isEqualTo(List.of("current projection"));
+        when(authority.requestRevision()).thenReturn("1");
+        view.populate(input, resumed, authority, List.of());
+        assertThat(input).doesNotContainKey("history");
+        var noHistory = new LinkedHashMap<String, Object>();
+        noHistory.put("history", List.of());
+        view.populate(noHistory, resumed, authority, List.of());
+        assertThat(noHistory).doesNotContainKey("historyAvailable");
+        var inline = new WorkflowTeamView(mapper, new WorkflowTeamPolicy(true, 30, WorkflowTeamPolicy.Discovery.FULL, true));
+        var full = new LinkedHashMap<String, Object>();
+        full.put("history", List.of("existing inline contract"));
+        inline.populate(full, resumed, authority, List.of());
+        assertThat(full).containsKey("history").doesNotContainKey("historyAvailable");
+    }
+
     @Test void onlyManagerCanDelegateAndAnswer() {
         var result = runner.run(request, quick, script(handBack(), policy(), done("child report"), done("manager answer")), host);
         assertThat(result.message()).isEqualTo("manager answer");

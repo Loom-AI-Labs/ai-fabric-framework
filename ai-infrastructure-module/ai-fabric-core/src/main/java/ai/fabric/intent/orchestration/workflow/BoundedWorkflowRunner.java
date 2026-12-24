@@ -36,7 +36,7 @@ public final class BoundedWorkflowRunner {
                 throw new IllegalArgumentException("Invalid workflow completion finding");
         }
     }
-    public enum DecisionType { ACTION, DELEGATE, HAND_BACK, DESCRIBE_ACTIONS, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
+    public enum DecisionType { ACTION, DELEGATE, HAND_BACK, DESCRIBE_ACTIONS, READ_HISTORY, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
     public record Decision(DecisionType type, String action, Map<String, Object> parameters,
                            String message, List<String> questions, WorkflowDelegation delegation,
                            boolean returnAfterSuccess, List<String> effectReferences) {
@@ -272,6 +272,16 @@ public final class BoundedWorkflowRunner {
                 else actions.verifyAuthority(request);
                 if (decision.type() == DecisionType.HAND_BACK && (!actions.managed() || delegation == null))
                     throw new SecurityException("WORKFLOW_HAND_BACK_DENIED");
+                if (decision.type() == DecisionType.READ_HISTORY) {
+                    if (!actions.managed()) throw new SecurityException("WORKFLOW_HISTORY_DENIED");
+                    // The caller cannot name a conversation, participant or revision. Persist no message data.
+                    var scope = WorkflowTeamView.historyScope(current.get(), actions.requestRevision());
+                    allowance.action(false);
+                    steps.add(new Step(request.workId() + ":step:" + (steps.size() + 1), "metadata:history", false,
+                        scope, actions.fingerprint(scope), Effect.EXECUTED, Map.of(), "WORKFLOW_DISCOVERY"));
+                    current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null));
+                    continue;
+                }
                 if (decision.type() == DecisionType.DESCRIBE_ACTIONS) {
                     if (!actions.managed() || profile == null) throw new SecurityException("WORKFLOW_DISCOVERY_DENIED");
                     var names = WorkflowAssignments.describe(decision.parameters(), profile);

@@ -17,6 +17,7 @@ public final class WorkflowTeamView {
 
     public void populate(Map<String, Object> input, WorkflowCheckpoint work, WorkflowExecution.Authority authority,
                          List<AIActionMetaData> visible) {
+        projectHistory(input, work, authority.requestRevision());
         boolean manager = work.activeDelegation() == null;
         WorkflowCheckpoint view;
         if (manager) {
@@ -43,6 +44,25 @@ public final class WorkflowTeamView {
         }
         if (policy.workingMemory()) input.put("workingMemory", memory(view, manager, authority));
         input.put("observations", WorkflowObservationWindow.project(view, mapper, 119000 - size(input)));
+    }
+
+    static Map<String, Object> historyScope(WorkflowCheckpoint work, String revision) {
+        var assignment = work.activeDelegation();
+        return Map.of("revision", revision, "participant", assignment == null ? "manager" : assignment.operationId());
+    }
+
+    private void projectHistory(Map<String, Object> input, WorkflowCheckpoint work, String revision) {
+        if (!policy.managed() || !policy.workingMemory() || policy.discovery() != WorkflowTeamPolicy.Discovery.AUTOMATIC
+            || !(input.get("history") instanceof List<?> messages) || messages.isEmpty()) return;
+        var scope = historyScope(work, revision);
+        // Only expose the current authorized projection, including on resume. A marker is never access.
+        boolean requested = work.steps().stream().anyMatch(step -> step.discovery()
+            && step.action().equals("metadata:history") && step.effect() == WorkflowCheckpoint.Effect.EXECUTED
+            && scope.equals(step.parameters()));
+        if (!requested) {
+            input.remove("history");
+            input.put("historyAvailable", true);
+        }
     }
 
     private void catalogue(Map<String, Object> input, List<AIActionMetaData> visible, WorkflowCheckpoint view) {

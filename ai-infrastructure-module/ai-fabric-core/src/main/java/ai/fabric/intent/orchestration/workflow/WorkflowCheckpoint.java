@@ -66,7 +66,8 @@ public record WorkflowCheckpoint(String workId, String requestFingerprint, Strin
             return "WORKFLOW_ASSIGNMENT".equals(code) && action.startsWith("profile:");
         }
         public boolean discovery() {
-            return "WORKFLOW_DISCOVERY".equals(code) && action.equals("metadata:describe");
+            return "WORKFLOW_DISCOVERY".equals(code)
+                && (action.equals("metadata:describe") || action.equals("metadata:history"));
         }
         @Override public String toString() { return "WorkflowStep[operationId=" + operationId + ",effect=" + effect + "]"; }
         public Step observed(Effect result, Map<String, Object> data, String reason) {
