@@ -68,6 +68,40 @@ class ManagedTeamWorkflowTest {
         assertThat(host.dispatched).containsExactly("work:step:2", "work:step:3");
     }
 
+    @Test void secondSpecialistContinuesAcrossTheEightActionBoundaryWithoutRepeatingTheFirstSave() {
+        var team = new Host() {
+            @Override public List<WorkflowDelegationProfile> delegatedProfiles() {
+                return List.of(super.delegatedProfiles().getFirst(),
+                    new WorkflowDelegationProfile("policy", "rules", "Policies", List.of("read", "write")));
+            }
+            @Override public String fingerprint(Map<String,Object> params) { return params.toString(); }
+        };
+        java.util.function.IntFunction<Decision> read = id ->
+            new Decision(DecisionType.ACTION, "read", Map.of("id", id), null, null);
+        var first = runner.run(request, goal, script(read.apply(1), read.apply(2), write(), policy(),
+            read.apply(3), read.apply(4), read.apply(5)), team);
+        assertThat(first.state()).isEqualTo(State.YIELDED);
+        assertThat(first.stopCode()).isEqualTo("WORKFLOW_ACTION_LIMIT");
+        assertThat(first.activeDelegation().task().profileId()).isEqualTo("policy");
+        assertThat(first.usage().actions()).isEqualTo(8);
+        assertThat(first.usage().writes()).isOne();
+        assertThat(team.value).isEqualTo(31);
+
+        var second = new Decision(DecisionType.ACTION, "write", Map.of("value", 72), null, null, null, true, null);
+        var nextRunner = new BoundedWorkflowRunner(store, clock);
+        var result = nextRunner.run(request, goal,
+            script(second, done("Both reviewed", "work:step:4", "work:step:9")), team);
+        assertThat(result.state()).isEqualTo(State.COMPLETE);
+        assertThat(result.message()).isEqualTo("Both reviewed");
+        assertThat(result.goal().segmentNumber()).isEqualTo(2);
+        assertThat(result.deadline()).isEqualTo(first.deadline());
+        assertThat(result.usage().writes()).isEqualTo(2);
+        assertThat(result.usage().modelCalls()).isEqualTo(9);
+        assertThat(team.value).isEqualTo(72);
+        assertThat(team.dispatched).containsExactly("work:step:2", "work:step:3", "work:step:4",
+            "work:step:6", "work:step:7", "work:step:8", "work:step:9");
+    }
+
     @Test void lastWriteKeepsTheReceiptAndRequiresManagerReviewAfterRenewal() {
         var limit = new WorkflowPolicy(true, 8, 1, 16, 3, goal.timeout(), goal.goal());
         var first = runner.run(request, limit, script(write()), host);
