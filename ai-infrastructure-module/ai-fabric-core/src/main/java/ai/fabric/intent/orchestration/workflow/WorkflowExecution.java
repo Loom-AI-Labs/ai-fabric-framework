@@ -29,8 +29,10 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
             || !checkpoint.authorityFingerprint().equals(request.authorityFingerprint())
             || !checkpoint.definitionFingerprint().equals(request.definitionFingerprint()))
             throw new IllegalArgumentException("WORKFLOW_REPLAY_CONFLICT");
-        var allowance = new WorkflowAllowance(policy, checkpoint.deadline(), clock, checkpoint.usage(), usage -> {
-            authority.verify(request); checkpoints.verifyLease(request.workId());
+        var allowance = new WorkflowAllowance(policy, checkpoint.deadline(), clock, checkpoint.usage(), checkpoint.goal(), (usage, kind) -> {
+            if (kind.localCheckpoint()) authority.verifyCheckpointAndGetGuard(request);
+            else authority.verify(request);
+            checkpoints.verifyLease(request.workId());
             for (int attempt = 0; attempt < 3; attempt++) {
                 var old = checkpoints.find(request.workId()).orElseThrow();
                 var next = new WorkflowCheckpoint(old.workId(), old.requestFingerprint(), old.authorityFingerprint(),
@@ -39,7 +41,7 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
                 if (checkpoints.compareAndSet(old, next)) return;
             }
             throw new IllegalStateException("WORKFLOW_ALLOWANCE_CHECKPOINT_CONFLICT");
-        }, checkpoint.goal());
+        });
         return WorkflowModelCallScope.open(allowance);
     }
     public interface Authority {
@@ -62,6 +64,15 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         default OrchestrationTurnGuard verifyAndGetGuard(BoundedWorkflowRunner.Request request) {
             verify(request);
             return null;
+        }
+        /**
+         * Only for internal workflow bookkeeping, never an admission to spend or execute.
+         * A host may verify its current bounded lease, owner, budget and cancellation fence
+         * locally. Return only the guard checked now; that guard must independently authorize
+         * dispatch. Hosts without such a fence keep the ordinary live verification.
+         */
+        default OrchestrationTurnGuard verifyCheckpointAndGetGuard(BoundedWorkflowRunner.Request request) {
+            return verifyAndGetGuard(request);
         }
         String fingerprint(Map<String, Object> parameters);
         BoundedWorkflowRunner.Outcome reconcile(WorkflowCheckpoint.Step step);

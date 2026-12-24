@@ -64,6 +64,7 @@ class BoundedWorkflowStepTest {
             saves.incrementAndGet(); return ActionResult.builder().success(true).data(ActionPayload.object(Map.of("receiptId", "receipt"))).build();
         });
         when(authority.fingerprint(anyMap())).thenReturn("params");
+        when(authority.verifyCheckpointAndGetGuard(any())).thenCallRealMethod();
         when(authority.observation(any(), any(), any())).thenReturn(Map.of("receiptId", "receipt"));
         when(core.generateContent(any(), any())).thenAnswer(call -> {
             WorkflowModelCallScope.beforeModelCall();
@@ -96,6 +97,38 @@ class BoundedWorkflowStepTest {
         assertThat(step.process(context).getIntentResult().isSuccess()).isTrue();
         assertThat(boundaries.get()).isGreaterThan(1);
         verify(guard, times(boundaries.get())).verifyBeforeOrchestration();
+    }
+    @Test void localCheckpointNeverReplacesLiveDispatchPermission() {
+        var guard = mock(OrchestrationTurnGuard.class);
+        context.getOrchestrationContext().setOrchestrationTurnGuard(guard);
+        doReturn(guard).when(authority).verifyCheckpointAndGetGuard(any());
+        doThrow(new ai.fabric.intent.orchestration.control.OrchestrationControlException("REVOKED", "Revoked"))
+            .when(guard).verifyBeforeAction(any(), any());
+        replies.add("{\"type\":\"ACTION\",\"action\":\"save_draft\",\"parameters\":{}}");
+        step.process(context);
+        verify(guard).verifyBeforeAction(any(), any());
+        verify(authority, atLeast(2)).verifyCheckpointAndGetGuard(any());
+        verify(writer, never()).executeAction(anyMap(), any());
+    }
+    @Test void modelAdmissionAndWriteReservationAlwaysRequireLiveAuthority() {
+        var execution = context.getOrchestrationContext().getWorkflowExecution();
+        try (var scope = execution.openModelScope(java.time.Clock.systemUTC())) {
+            var allowance = WorkflowModelCallScope.current().orElseThrow();
+            doThrow(new SecurityException("revoked")).when(authority).verify(any());
+            allowance.action(false);
+            allowance.correction();
+            verify(authority, times(2)).verifyCheckpointAndGetGuard(any());
+            assertThatThrownBy(WorkflowModelCallScope::beforeModelCall).hasMessage("revoked");
+            assertThatThrownBy(() -> allowance.action(true)).hasMessage("revoked");
+            assertThat(allowance.usage()).isEqualTo(new WorkflowAllowance.Usage(1, 0, 0, 1));
+        }
+    }
+    @Test void cancelledCheckpointStopsBeforeAnyPlannerOrHandler() {
+        doThrow(new SecurityException("cancelled")).when(authority).verifyCheckpointAndGetGuard(any());
+        assertThat(step.process(context).getIntentResult().isSuccess()).isFalse();
+        verify(authority).verifyCheckpointAndGetGuard(any());
+        verifyNoInteractions(core);
+        assertThat(saves.get()).isZero();
     }
     @Test void aDifferentTurnGuardStillBlocksPlanning() {
         var guard = mock(OrchestrationTurnGuard.class);

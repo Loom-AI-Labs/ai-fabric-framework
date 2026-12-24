@@ -72,6 +72,10 @@ public final class BoundedWorkflowRunner {
     public interface Actions {
         /** Reauthorize actor, scope, release and resource without making model calls. */
         void verifyAuthority(Request request);
+        /** No provider call, action, reconciliation or completion may rely on this check alone. */
+        default void verifyCheckpoint(Request request) { verifyAuthority(request); }
+        /** A host doing its own live check immediately before the handler can use a checkpoint here. */
+        default void verifyDispatch(Request request) { verifyAuthority(request); }
         /** Unknown/denied names throw. Visibility alone never grants execution. */
         boolean isWrite(String action);
         String fingerprint(Map<String, Object> parameters);
@@ -173,25 +177,30 @@ public final class BoundedWorkflowRunner {
         if (found.state() != State.RUNNING) return found;
         AtomicReference<WorkflowCheckpoint> current = new AtomicReference<>(found);
         WorkflowCheckpoint initial = found;
-        WorkflowAllowance allowance = WorkflowModelCallScope.current().orElseGet(() -> new WorkflowAllowance(policy, initial.deadline(), clock, initial.usage(), usage -> {
-            store.verifyLease(request.workId()); actions.verifyAuthority(request);
+        WorkflowAllowance allowance = WorkflowModelCallScope.current().orElseGet(() -> new WorkflowAllowance(policy, initial.deadline(), clock, initial.usage(), initial.goal(), (usage, kind) -> {
+            store.verifyLease(request.workId());
+            if (kind.localCheckpoint()) actions.verifyCheckpoint(request);
+            else actions.verifyAuthority(request);
             WorkflowCheckpoint old = current.get();
             current.set(persist(old, usage, old.steps(), old.state(), old.message(), old.questions(), old.stopCode()));
-        }, initial.goal()));
+        }));
         try (var ignored = WorkflowModelCallScope.open(allowance)) {
             while (true) {
-                allowance.verify(); store.verifyLease(request.workId()); actions.verifyAuthority(request);
+                allowance.verify(); store.verifyLease(request.workId());
+                var steps = new ArrayList<>(current.get().steps());
+                boolean pending = !steps.isEmpty() && (steps.getLast().effect() == Effect.DISPATCHING
+                    || steps.getLast().effect() == Effect.OUTCOME_UNKNOWN);
+                if (pending) actions.verifyAuthority(request);
+                else actions.verifyCheckpoint(request);
                 if (policy.goalMode() && (current.get().goal().consecutiveNoProgress() >= policy.goal().maxConsecutiveNoProgress()
                     || current.get().goal().consecutivePlannerFailures() >= policy.goal().maxConsecutivePlannerFailures()))
                     return persist(current.get(), allowance.usage(), current.get().steps(), State.PAUSED, current.get().message(),
                         List.of(), current.get().goal().consecutivePlannerFailures() >= policy.goal().maxConsecutivePlannerFailures()
                             ? "WORKFLOW_PLANNER_UNAVAILABLE" : "WORKFLOW_NO_PROGRESS");
-                var steps = new ArrayList<>(current.get().steps());
                 boolean pendingDelegation = !steps.isEmpty() && current.get().goal() != null
                     && current.get().goal().activeDelegation() != null
                     && steps.getLast().operationId().equals(current.get().goal().activeDelegation().operationId());
-                if (!steps.isEmpty() && !pendingDelegation
-                    && (steps.getLast().effect() == Effect.DISPATCHING || steps.getLast().effect() == Effect.OUTCOME_UNKNOWN)) {
+                if (pending && !pendingDelegation) {
                     Step reserved = steps.get(steps.size() - 1);
                     Outcome recovered = actions.reconcile(reserved);
                     steps.set(steps.size() - 1, reserved.observed(recovered.effect(), recovered.observation(), recovered.code()));
@@ -234,7 +243,9 @@ public final class BoundedWorkflowRunner {
                     allowance.correction();
                     continue;
                 }
-                allowance.verify(); store.verifyLease(request.workId()); actions.verifyAuthority(request);
+                allowance.verify(); store.verifyLease(request.workId());
+                if (decision.type() == DecisionType.ACTION) actions.verifyCheckpoint(request);
+                else actions.verifyAuthority(request);
                 if (decision.type() == DecisionType.WAIT_EXTERNAL) {
                     // Only a trusted root with an actual pending job can release its durable lease.
                     if (!policy.goalMode() || delegation != null || actions.delegationOnly() || !actions.externalWaitingAllowed())
@@ -301,7 +312,7 @@ public final class BoundedWorkflowRunner {
                     decision.parameters(), actions.fingerprint(decision.parameters()), Effect.DISPATCHING, Map.of(), null);
                 steps.add(step);
                 current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null));
-                allowance.verify(); store.verifyLease(request.workId()); actions.verifyAuthority(request);
+                allowance.verify(); store.verifyLease(request.workId()); actions.verifyDispatch(request);
                 Outcome outcome;
                 try { outcome = actions.invoke(step, allowance); }
                 catch (RuntimeException failure) {

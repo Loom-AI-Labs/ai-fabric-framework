@@ -54,6 +54,30 @@ inherited child work use that root allowance. Child scopes cannot replace it.
 Model limits are distinct from the application's financial/provider ledger;
 hosts must retain their existing provider accounting and admission guards.
 
+### Internal checkpoints and live authorization
+
+By default the runner uses full authorization throughout. A trusted host can
+implement `WorkflowExecution.Authority.verifyCheckpointAndGetGuard` to check
+an already admitted segment locally. Check the current work owner, lease,
+deadline, control epoch, pause/cancellation state and budget on every call.
+Return only the exact guard just checked. This is an execution hook, never
+a model parameter, a new grant or a time-based permission cache.
+
+- Use the local path only for internal planning transitions, read and
+  correction accounting, and bookkeeping before a governed dispatch.
+- Verify live at admission, resume, every model call (including corrections),
+  write reservation, actual handler access, reconciliation and completion.
+  The bound guard's `verifyBeforeAction` must independently check current
+  authority. A different or absent guard cannot substitute for it.
+- Check current ownership and permission at the receiver in the transaction
+  that accesses the resource. A revoked login must block the next external
+  boundary even if the previous local checkpoint passed. Keep the original
+  lease deadline; do not extend it on an internal check.
+- For a custom runner adapter, `Actions.verifyCheckpoint` and
+  `Actions.verifyDispatch` default to full checks. Override the latter only
+  if an independent live check immediately precedes the handler. Planning
+  providers must use the root model-call scope, including inherited work.
+
 ## Effects and Confirmation
 
 All action dispatch uses `DefaultGovernedActionInvocationService`. Registered

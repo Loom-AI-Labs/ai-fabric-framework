@@ -62,6 +62,17 @@ public class BoundedWorkflowStep implements PipelineStep {
                 var current = orchestration.getOrchestrationTurnGuard();
                 if (current != null && current != verified) current.verifyBeforeOrchestration();
             }
+            public void verifyCheckpoint(BoundedWorkflowRunner.Request request) {
+                var verified = authority.verifyCheckpointAndGetGuard(request);
+                var current = orchestration.getOrchestrationTurnGuard();
+                if (current != null && current != verified) current.verifyBeforeOrchestration();
+            }
+            public void verifyDispatch(BoundedWorkflowRunner.Request request) {
+                // The governed invoker runs the same live guard again at the actual handler.
+                var current = orchestration.getOrchestrationTurnGuard();
+                if (current == null) verifyAuthority(request);
+                else if (authority.verifyCheckpointAndGetGuard(request) != current) verifyAuthority(request);
+            }
             public boolean isWrite(String name) {
                 var metadata = registry.findMetadata(name).orElseThrow(() -> new IllegalArgumentException("WORKFLOW_ACTION_NOT_REGISTERED"));
                 boolean read = metadata.getAccessMode() == ActionAccessMode.READ;
