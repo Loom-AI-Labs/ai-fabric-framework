@@ -76,6 +76,39 @@ class BoundedWorkflowStepTest {
         step = new BoundedWorkflowStep(registry, core, new DefaultStructuredJsonCallExecutor(new StructuredJsonExtractor(), mapper),
             prompts, new PromptRenderer(), mapper);
     }
+    @Test void onlyTypedMisplacedWorkflowControlsLeaveTheRegisteredWriteParameters() {
+        var changes = List.of(Map.of("path", "/draft/field", "operation", "SET", "value", "new"));
+        var save = AIActionMetaData.builder().name("save_draft").accessMode(ActionAccessMode.WRITE_ONLY)
+            .parameterSchemas(Map.of("changes", AIActionParamSchema.builder().name("changes")
+                .type(AIActionParamType.ARRAY).build())).requiredParameters(Set.of("changes")).build();
+        var action = BoundedWorkflowRunner.DecisionType.ACTION;
+        var misplaced = new BoundedWorkflowRunner.Decision(action, "save_draft",
+            Map.of("changes", changes, "returnAfterSuccess", true), null, null);
+        var corrected = BoundedWorkflowStep.separateReturnFlag(misplaced, save);
+        assertThat(corrected.returnAfterSuccess()).isTrue();
+        assertThat(corrected.parameters()).containsOnly(entry("changes", changes));
+        assertThat(misplaced.parameters()).containsKey("returnAfterSuccess");
+
+        var wrong = new BoundedWorkflowRunner.Decision(action, "save_draft",
+            Map.of("changes", changes, "returnAfterSuccess", "true"), null, null);
+        var extra = new BoundedWorkflowRunner.Decision(action, "save_draft",
+            Map.of("changes", changes, "returnAfterSuccess", true, "force", true), null, null);
+        assertThat(BoundedWorkflowStep.separateReturnFlag(wrong, save)).isSameAs(wrong);
+        assertThat(BoundedWorkflowStep.separateReturnFlag(extra, save)).isSameAs(extra);
+        assertThat(BoundedWorkflowStep.separateReturnFlag(misplaced, null)).isSameAs(misplaced);
+        save.setAccessMode(ActionAccessMode.READ);
+        assertThat(BoundedWorkflowStep.separateReturnFlag(misplaced, save)).isSameAs(misplaced);
+        save.setAccessMode(ActionAccessMode.READ_WRITE);
+        save.setInputSchema(Map.of("type", "object"));
+        assertThat(BoundedWorkflowStep.separateReturnFlag(misplaced, save)).isSameAs(misplaced);
+        save.setInputSchema(null);
+        save.setParameterSchemas(Map.of("returnAfterSuccess", AIActionParamSchema.builder().type(AIActionParamType.BOOLEAN).build(),
+            "changes", save.getParameterSchemas().get("changes")));
+        assertThat(BoundedWorkflowStep.separateReturnFlag(misplaced, save)).isSameAs(misplaced);
+        save.setParameterSchemas(Map.of());
+        assertThat(BoundedWorkflowStep.separateReturnFlag(misplaced, save)).isSameAs(misplaced);
+    }
+
     @Test void normalPipelineDispatchesGovernedWriteWithServerOperationIdAndNoVectorRequirement() {
         replies.add("{\"type\":\"ACTION\",\"action\":\"save_draft\",\"parameters\":{\"operationId\":\"forged\"}}");
         replies.add("{\"type\":\"COMPLETE\",\"message\":\"Draft saved.\"}");
