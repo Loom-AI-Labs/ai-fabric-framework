@@ -104,7 +104,7 @@ public final class WorkflowAssignments {
         var expected = effects(work, revision);
         if (!new HashSet<>(expected).equals(new HashSet<>(decision.effectReferences())))
             return new CompletionFinding("WORKFLOW_EFFECT_REFERENCE_MISMATCH",
-                "Review the actual saved effects. Copy the exact current committedOperationIds into effectReferences. A check is not a write.");
+                "Review the actual saved effects. Use the current completion template for effectReferences. A check is not a write.");
         if (decision.message() == null || decision.message().isBlank())
             return new CompletionFinding("WORKFLOW_MANAGER_ANSWER_REQUIRED", "Return the final reviewed customer response in message.");
         return null;

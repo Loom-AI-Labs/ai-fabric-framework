@@ -64,6 +64,16 @@ class ManagedTeamWorkflowTest {
         assertThat(mapper.readValue(mapper.writeValueAsBytes(result), WorkflowCheckpoint.class).activeDelegation()).isNull();
     }
 
+    @ParameterizedTest @ValueSource(booleans={false,true})
+    void missingOrStaleReferenceCannotFinishOrReplayASave(boolean background) {
+        var result = runner.run(request, background ? goal : quick, script(write(), done("omitted"),
+            done("wrong turn", "another:step:2"), done("reviewed","work:step:2")), host);
+        assertThat(result.state()).isEqualTo(State.COMPLETE);
+        assertThat(result.message()).isEqualTo("reviewed");
+        assertThat(result.usage().corrections()).isEqualTo(2);
+        assertThat(host.dispatched).containsExactly("work:step:2");
+    }
+
     @Test void onlyManagerCanDelegateAndAnswer() {
         var result = runner.run(request, quick, script(handBack(), policy(), done("child report"), done("manager answer")), host);
         assertThat(result.message()).isEqualTo("manager answer");

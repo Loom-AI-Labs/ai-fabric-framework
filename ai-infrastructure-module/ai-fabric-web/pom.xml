@@ -8,7 +8,7 @@
     <parent>
         <groupId>io.github.loom-ai-labs</groupId>
         <artifactId>ai-fabric-bom</artifactId>
-        <version>0.8.78</version>
+        <version>0.8.79</version>
     </parent>
 
     <artifactId>ai-fabric-web</artifactId>
