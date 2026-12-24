@@ -229,6 +229,14 @@ public final class BoundedWorkflowRunner {
                 }
                 Decision decision;
                 try {
+                    // A renewable segment is not a user decision. Yield before showing a managed
+                    // planner zero remaining capacity; a read-only policy never gains writes.
+                    if (policy.goalMode() && actions.managed()) {
+                        var used = allowance.segmentUsage();
+                        if (used.actions() >= policy.maxActions()) throw new WorkflowAllowance.Stop("WORKFLOW_ACTION_LIMIT");
+                        if (policy.maxWrites() > 0 && used.writes() >= policy.maxWrites())
+                            throw new WorkflowAllowance.Stop("WORKFLOW_WRITE_LIMIT");
+                    }
                     var initialAssignment = actions.managed() && steps.isEmpty() && current.get().stopCode() == null
                         ? actions.initialDelegation() : java.util.Optional.<WorkflowDelegation>empty();
                     if (delegation != null && actions.managed() && allowance.segmentUsage().modelCalls() >= policy.maxModelCalls() - 1) {

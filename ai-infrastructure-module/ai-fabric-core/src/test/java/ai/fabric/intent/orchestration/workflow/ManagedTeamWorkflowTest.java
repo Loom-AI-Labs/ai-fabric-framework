@@ -51,6 +51,52 @@ class ManagedTeamWorkflowTest {
         return (c,a) -> { a.modelCall(); return queue.remove(); };
     }
 
+    @Test void lastReadYieldsBeforeTheSpecialistPlansAndRetainsItsAssignment() {
+        var limit = new WorkflowPolicy(true, 2, 2, 16, 3, goal.timeout(), goal.goal());
+        var read = new Decision(DecisionType.ACTION, "read", Map.of(), null, null);
+        var first = runner.run(request, limit, script(read), host);
+        assertThat(first.state()).isEqualTo(State.YIELDED);
+        assertThat(first.stopCode()).isEqualTo("WORKFLOW_ACTION_LIMIT");
+        assertThat(first.usage().modelCalls()).isOne();
+        assertThat(first.activeDelegation().task()).isEqualTo(initial);
+        var resumed = runner.run(request, limit, script(write(), done("Reviewed", "work:step:3")), host);
+        assertThat(resumed.state()).isEqualTo(State.COMPLETE);
+        assertThat(resumed.deadline()).isEqualTo(first.deadline());
+        assertThat(resumed.goal().segmentNumber()).isEqualTo(2);
+        assertThat(resumed.usage().modelCalls()).isEqualTo(3);
+        assertThat(resumed.usage().actions()).isEqualTo(3);
+        assertThat(host.dispatched).containsExactly("work:step:2", "work:step:3");
+    }
+
+    @Test void lastWriteKeepsTheReceiptAndRequiresManagerReviewAfterRenewal() {
+        var limit = new WorkflowPolicy(true, 8, 1, 16, 3, goal.timeout(), goal.goal());
+        var first = runner.run(request, limit, script(write()), host);
+        assertThat(first.state()).isEqualTo(State.YIELDED);
+        assertThat(first.stopCode()).isEqualTo("WORKFLOW_WRITE_LIMIT");
+        assertThat(first.activeDelegation()).isNull();
+        assertThat(first.usage().modelCalls()).isOne();
+        host.authorized = false;
+        assertThatThrownBy(() -> runner.run(request, limit, script(), host)).hasMessage("DENIED");
+        host.authorized = true;
+        var resumed = runner.run(request, limit, script(done("Reviewed", "work:step:2")), host);
+        assertThat(resumed.state()).isEqualTo(State.COMPLETE);
+        assertThat(resumed.usage().writes()).isOne();
+        assertThat(resumed.usage().modelCalls()).isEqualTo(2);
+        assertThat(host.dispatched).containsExactly("work:step:2");
+    }
+
+    @Test void zeroWritePolicyAndQuickReviewNeverRequireRenewal() {
+        var readOnly = new WorkflowPolicy(true, 2, 0, 16, 3, goal.timeout(), goal.goal());
+        assertThat(runner.run(request, readOnly, script(done("No change"), done("Reviewed")), host).state())
+            .isEqualTo(State.COMPLETE);
+        assertThat(host.dispatched).isEmpty();
+        var bounded = new WorkflowPolicy(true, 2, 1, 16, 3, goal.timeout());
+        var quickRunner = new BoundedWorkflowRunner(new BoundedWorkflowRunnerTest.Store(), clock);
+        assertThat(quickRunner.run(request, bounded, script(write(), done("Reviewed", "work:step:2")), host).state())
+            .isEqualTo(State.COMPLETE);
+        assertThat(host.dispatched).containsExactly("work:step:2");
+    }
+
     @ParameterizedTest @ValueSource(booleans={false,true})
     void trustedFollowUpSkipsSelectionButNeverManagerReview(boolean background) throws Exception {
         var result = runner.run(request, background ? goal : quick, script(write(), done("wrong","invented"), done("reviewed","work:step:2")), host);
