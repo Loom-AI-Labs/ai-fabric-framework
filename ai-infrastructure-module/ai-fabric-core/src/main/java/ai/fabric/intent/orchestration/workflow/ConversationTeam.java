@@ -4,7 +4,11 @@ import ai.fabric.intent.orchestration.capability.EffectiveCapabilityProfile;
 import java.util.*;
 
 /** Trusted application binding for an active chat. Not an input or a new principal. */
-public record ConversationTeam(String definitionHash, String managerInstructions, List<Member> members) {
+public record ConversationTeam(String definitionHash, String managerInstructions, List<Member> members,
+                               WorkflowTeamPolicy policy) {
+    public ConversationTeam(String definitionHash, String managerInstructions, List<Member> members) {
+        this(definitionHash, managerInstructions, members, WorkflowTeamPolicy.disabled());
+    }
     public record Member(WorkflowDelegationProfile profile, String purpose) {
         public Member {
             Objects.requireNonNull(profile);
@@ -14,6 +18,7 @@ public record ConversationTeam(String definitionHash, String managerInstructions
     }
 
     public ConversationTeam {
+        Objects.requireNonNull(policy);
         members = List.copyOf(members);
         if (definitionHash == null || definitionHash.isBlank() || managerInstructions == null
             || managerInstructions.isBlank() || managerInstructions.length() > 32000 || members.isEmpty()

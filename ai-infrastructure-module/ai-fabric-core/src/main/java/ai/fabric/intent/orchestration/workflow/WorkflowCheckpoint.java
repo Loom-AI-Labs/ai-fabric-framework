@@ -16,6 +16,30 @@ public record WorkflowCheckpoint(String workId, String requestFingerprint, Strin
         this(workId, requestFingerprint, authorityFingerprint, definitionFingerprint, deadline, version, usage,
             steps, state, message, questions, stopCode, null);
     }
+    /** Assignment entries are journalled before any child action. Quick edit needs no goal scheduler. */
+    public WorkflowGoalProgress.Delegation activeDelegation() {
+        if (goal != null && goal.activeDelegation() != null) return goal.activeDelegation();
+        for (var step : steps.reversed()) {
+            if (step.assignment()) {
+                if (step.effect() != Effect.DISPATCHING) return null;
+                var p = step.parameters();
+                var task = new WorkflowDelegation(step.action().substring("profile:".length()),
+                    (String) p.get("task"), references(p.get("workReferences")), references(p.get("sourceReferences")));
+                return new WorkflowGoalProgress.Delegation(step.operationId(), task, step.parameterFingerprint());
+            }
+        }
+        return null;
+    }
+
+    private static List<String> references(Object refs) {
+        return ((List<?>) refs).stream().map(String.class::cast).toList();
+    }
+
+    public WorkflowCheckpoint withSteps(List<Step> visible) {
+        return new WorkflowCheckpoint(workId, requestFingerprint, authorityFingerprint, definitionFingerprint,
+            deadline, version, usage, visible, state, message, questions, stopCode, goal);
+    }
+
     public enum State { RUNNING, YIELDED, WAITING_EXTERNAL, PAUSED, COMPLETE, NEEDS_INPUT, UNSUPPORTED, CONFIRMATION_REQUIRED, STOPPED }
     public enum Effect { DISPATCHING, EXECUTED, REJECTED, CONFIRMATION_REQUIRED, OUTCOME_UNKNOWN }
     private static final String EXTERNAL_WAKE = "WORKFLOW_EXTERNAL_WAKE_REQUESTED";
@@ -37,6 +61,12 @@ public record WorkflowCheckpoint(String workId, String requestFingerprint, Strin
             Objects.requireNonNull(operationId); Objects.requireNonNull(action);
             parameters = WorkflowValues.snapshot(parameters); observation = WorkflowValues.snapshot(observation);
             Objects.requireNonNull(parameterFingerprint); Objects.requireNonNull(effect);
+        }
+        public boolean assignment() {
+            return "WORKFLOW_ASSIGNMENT".equals(code) && action.startsWith("profile:");
+        }
+        public boolean discovery() {
+            return "WORKFLOW_DISCOVERY".equals(code) && action.equals("metadata:describe");
         }
         @Override public String toString() { return "WorkflowStep[operationId=" + operationId + ",effect=" + effect + "]"; }
         public Step observed(Effect result, Map<String, Object> data, String reason) {

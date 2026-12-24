@@ -92,6 +92,11 @@ public final class ConversationalAutonomyStep implements PipelineStep {
             public boolean continueWithinRequest() { return true; }
             public boolean conversationalConfirmation() { return true; }
             public Optional<ConversationTeam> conversationTeam() { return published; }
+            public Optional<WorkflowContinuity> continuity() { return Optional.ofNullable(original.getWorkflowContinuity()); }
+            public Map<String, Object> managerEvidence(WorkflowCheckpoint.Step step) {
+                // This journal contains prepared post-action facts only, never the raw receiver response.
+                return step.observation();
+            }
             public List<WorkflowDelegationProfile> delegatedProfiles() { return members; }
             public void verifyDelegation(WorkflowDelegation task) {
                 verify.run();

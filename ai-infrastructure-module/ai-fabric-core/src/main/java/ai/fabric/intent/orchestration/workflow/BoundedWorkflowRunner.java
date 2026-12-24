@@ -36,9 +36,14 @@ public final class BoundedWorkflowRunner {
                 throw new IllegalArgumentException("Invalid workflow completion finding");
         }
     }
-    public enum DecisionType { ACTION, DELEGATE, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
+    public enum DecisionType { ACTION, DELEGATE, HAND_BACK, DESCRIBE_ACTIONS, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
     public record Decision(DecisionType type, String action, Map<String, Object> parameters,
-                           String message, List<String> questions, WorkflowDelegation delegation) {
+                           String message, List<String> questions, WorkflowDelegation delegation,
+                           boolean returnAfterSuccess, List<String> effectReferences) {
+        public Decision(DecisionType type, String action, Map<String, Object> parameters,
+                        String message, List<String> questions, WorkflowDelegation delegation) {
+            this(type, action, parameters, message, questions, delegation, false, null);
+        }
         public Decision(DecisionType type, String action, Map<String, Object> parameters, String message, List<String> questions) {
             this(type, action, parameters, message, questions, null);
         }
@@ -46,6 +51,7 @@ public final class BoundedWorkflowRunner {
             Objects.requireNonNull(type);
             parameters = WorkflowValues.snapshot(parameters);
             questions = questions == null ? List.of() : List.copyOf(questions);
+            effectReferences = effectReferences == null ? List.of() : List.copyOf(effectReferences);
             if (type == DecisionType.ACTION && (action == null || action.isBlank()))
                 throw new IllegalArgumentException("WORKFLOW_ACTION_REQUIRED");
             if (type == DecisionType.DELEGATE && delegation == null)
@@ -86,6 +92,9 @@ public final class BoundedWorkflowRunner {
         default CompletionFinding validateCompletion(WorkflowCheckpoint checkpoint) { return null; }
         default List<WorkflowDelegationProfile> delegatedProfiles() { return List.of(); }
         default boolean delegationOnly() { return false; }
+        default boolean managed() { return false; }
+        default java.util.Optional<WorkflowDelegation> initialDelegation() { return java.util.Optional.empty(); }
+        default String requestRevision() { return "0"; }
         default boolean externalWaitingAllowed() { return false; }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
         default void verifyDelegatedAction(WorkflowDelegation delegation, String action, Map<String, Object> parameters) {
@@ -197,9 +206,9 @@ public final class BoundedWorkflowRunner {
                     return persist(current.get(), allowance.usage(), current.get().steps(), State.PAUSED, current.get().message(),
                         List.of(), current.get().goal().consecutivePlannerFailures() >= policy.goal().maxConsecutivePlannerFailures()
                             ? "WORKFLOW_PLANNER_UNAVAILABLE" : "WORKFLOW_NO_PROGRESS");
-                boolean pendingDelegation = !steps.isEmpty() && current.get().goal() != null
-                    && current.get().goal().activeDelegation() != null
-                    && steps.getLast().operationId().equals(current.get().goal().activeDelegation().operationId());
+                var delegation = current.get().activeDelegation();
+                boolean pendingDelegation = delegation != null
+                    && steps.getLast().operationId().equals(delegation.operationId());
                 if (pending && !pendingDelegation) {
                     Step reserved = steps.get(steps.size() - 1);
                     Outcome recovered = actions.reconcile(reserved);
@@ -207,7 +216,11 @@ public final class BoundedWorkflowRunner {
                     current.set(persist(current.get(), allowance.usage(), steps, stateAfter(recovered, policy), null, List.of(), recovered.code()));
                     if (current.get().state() != State.RUNNING) return current.get();
                 }
-                var delegation = current.get().goal() == null ? null : current.get().goal().activeDelegation();
+                if (delegation != null && actions.managed() && !WorkflowAssignments.current(current.get(), actions.requestRevision())) {
+                    WorkflowAssignments.finish(steps, delegation, DecisionType.HAND_BACK, null, List.of());
+                    current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null));
+                    continue;
+                }
                 WorkflowDelegationProfile profile = delegation == null ? null : profile(policy, actions, delegation.task().profileId());
                 if (delegation != null) {
                     actions.verifyDelegation(delegation.task());
@@ -215,7 +228,18 @@ public final class BoundedWorkflowRunner {
                         return persist(current.get(), allowance.usage(), steps, State.PAUSED, null, List.of(), "WORKFLOW_PROFILE_CHANGED");
                 }
                 Decision decision;
-                try { decision = planner.next(current.get(), allowance); }
+                try {
+                    var initialAssignment = actions.managed() && steps.isEmpty() && current.get().stopCode() == null
+                        ? actions.initialDelegation() : java.util.Optional.<WorkflowDelegation>empty();
+                    if (delegation != null && actions.managed() && allowance.segmentUsage().modelCalls() >= policy.maxModelCalls() - 1) {
+                        if (policy.goalMode()) throw new WorkflowAllowance.Stop("WORKFLOW_MODEL_LIMIT");
+                        decision = new Decision(DecisionType.HAND_BACK, null, null, "Remaining model budget reserved for review.", null);
+                    } else if (initialAssignment.isPresent()) {
+                        decision = new Decision(DecisionType.DELEGATE, null, null, null, null, initialAssignment.get());
+                    } else {
+                        decision = planner.next(current.get(), allowance);
+                    }
+                }
                 catch (PlanningFinding finding) {
                     var progress = current.get().goal();
                     if (progress != null) progress = progress.observed(false, finding.plannerFailure,
@@ -246,6 +270,19 @@ public final class BoundedWorkflowRunner {
                 allowance.verify(); store.verifyLease(request.workId());
                 if (decision.type() == DecisionType.ACTION) actions.verifyCheckpoint(request);
                 else actions.verifyAuthority(request);
+                if (decision.type() == DecisionType.HAND_BACK && (!actions.managed() || delegation == null))
+                    throw new SecurityException("WORKFLOW_HAND_BACK_DENIED");
+                if (decision.type() == DecisionType.DESCRIBE_ACTIONS) {
+                    if (!actions.managed() || profile == null) throw new SecurityException("WORKFLOW_DISCOVERY_DENIED");
+                    var names = WorkflowAssignments.describe(decision.parameters(), profile);
+                    for (var name : names) actions.isWrite(name);
+                    allowance.action(false);
+                    steps.add(new Step(request.workId() + ":step:" + (steps.size() + 1), "metadata:describe", false,
+                        Map.of("names", names), actions.fingerprint(decision.parameters()), Effect.EXECUTED,
+                        Map.of("requested", names), "WORKFLOW_DISCOVERY"));
+                    current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null));
+                    continue;
+                }
                 if (decision.type() == DecisionType.WAIT_EXTERNAL) {
                     // Only a trusted root with an actual pending job can release its durable lease.
                     if (!policy.goalMode() || delegation != null || actions.delegationOnly() || !actions.externalWaitingAllowed())
@@ -253,8 +290,10 @@ public final class BoundedWorkflowRunner {
                     return persist(current.get(), allowance.usage(), steps, State.WAITING_EXTERNAL, null, List.of(), null);
                 }
                 if (decision.type() == DecisionType.COMPLETE) {
-                    var finding = delegation == null ? actions.validateCompletion(current.get())
-                        : actions.validateDelegatedCompletion(current.get(), delegation.task());
+                    var finding = actions.managed() && delegation == null
+                        ? WorkflowAssignments.review(current.get(), decision, actions.requestRevision()) : null;
+                    if (finding == null) finding = delegation == null ? actions.validateCompletion(current.get())
+                        : actions.validateDelegatedCompletion(actions.managed() ? WorkflowAssignments.child(current.get()) : current.get(), delegation.task());
                     if (finding != null) {
                         current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING,
                             finding.detail(), List.of(), finding.code(), current.get().goal() == null ? null
@@ -265,28 +304,36 @@ public final class BoundedWorkflowRunner {
                 }
                 if (decision.type() == DecisionType.DELEGATE) {
                     if (delegation != null) throw new SecurityException("WORKFLOW_RECURSIVE_DELEGATION_DENIED");
+                    if (actions.managed() && WorkflowAssignments.stalled(current.get(), actions.requestRevision())) {
+                        current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING,
+                            "No further assignments without progress. Review verified work and report the remaining gap.",
+                            List.of(), "WORKFLOW_HAND_BACK_LIMIT"));
+                        allowance.correction();
+                        continue;
+                    }
                     var selected = profile(policy, actions, decision.delegation().profileId());
                     actions.verifyDelegation(decision.delegation());
                     allowance.action(false);
                     Step step = new Step(request.workId() + ":step:" + (steps.size() + 1), "profile:" + selected.profileId(), false,
                         Map.of("task", decision.delegation().task(), "workReferences", decision.delegation().workReferences(),
-                            "sourceReferences", decision.delegation().sourceReferences()), selected.definitionFingerprint(), Effect.DISPATCHING, Map.of(), null);
+                            "sourceReferences", decision.delegation().sourceReferences(), "revision", actions.requestRevision()),
+                        selected.definitionFingerprint(), Effect.DISPATCHING, Map.of(), "WORKFLOW_ASSIGNMENT");
                     steps.add(step);
-                    var progress = current.get().goal().delegation(new WorkflowGoalProgress.Delegation(step.operationId(),
-                        decision.delegation(), selected.definitionFingerprint()));
+                    var progress = current.get().goal();
+                    if (!actions.managed() && progress != null) progress = progress.delegation(
+                        new WorkflowGoalProgress.Delegation(step.operationId(), decision.delegation(), selected.definitionFingerprint()));
                     boolean repeated = steps.subList(0, steps.size() - 1).stream().anyMatch(previous ->
                         previous.action().equals(step.action()) && previous.parameters().equals(step.parameters()));
-                    if (repeated) progress = progress.observed(false, false, new WorkflowGoalProgress.Failure("WORKFLOW_DELEGATION_REPEATED", null));
+                    if (repeated && progress != null) progress = progress.observed(false, false, new WorkflowGoalProgress.Failure("WORKFLOW_DELEGATION_REPEATED", null));
                     current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null, progress));
                     continue;
                 }
                 if (decision.type() != DecisionType.ACTION) {
                     if (delegation != null) {
-                        for (int i = 0; i < steps.size(); i++) if (steps.get(i).operationId().equals(delegation.operationId()))
-                            steps.set(i, steps.get(i).observed(Effect.EXECUTED, Map.of("state", decision.type().name(),
-                                "message", decision.message() == null ? "" : decision.message(), "questions", decision.questions()), null));
-                        var progress = current.get().goal().delegation(null);
-                        if (decision.type() != DecisionType.COMPLETE) progress = progress.observed(false, false,
+                        WorkflowAssignments.finish(steps, delegation, decision.type(), decision.message(), decision.questions());
+                        var progress = current.get().goal();
+                        if (progress != null && progress.activeDelegation() != null) progress = progress.delegation(null);
+                        if (progress != null && decision.type() != DecisionType.COMPLETE) progress = progress.observed(false, false,
                             new WorkflowGoalProgress.Failure("WORKFLOW_DELEGATED_" + decision.type(), null));
                         current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null, progress));
                         continue;
@@ -297,6 +344,8 @@ public final class BoundedWorkflowRunner {
                         case UNSUPPORTED -> State.UNSUPPORTED;
                         default -> throw new IllegalStateException();
                     };
+                    if (state == State.COMPLETE && actions.managed())
+                        WorkflowAssignments.nominate(steps, decision, actions.requestRevision());
                     return persist(current.get(), allowance.usage(), steps, state, decision.message(), decision.questions(), null);
                 }
                 if (profile == null && actions.delegationOnly())
@@ -337,6 +386,12 @@ public final class BoundedWorkflowRunner {
                 }
                 if (current.get().state() != State.RUNNING) return current.get();
                 if (outcome.correctable()) allowance.correction();
+                else if (actions.managed() && delegation != null && decision.returnAfterSuccess()
+                    && outcome.effect() == Effect.EXECUTED && write
+                    && actions.validateDelegatedCompletion(WorkflowAssignments.child(current.get()), delegation.task()) == null) {
+                    WorkflowAssignments.finish(steps, delegation, DecisionType.COMPLETE, null, List.of());
+                    current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null));
+                }
             }
         } catch (WorkflowAllowance.Stop stop) {
             WorkflowCheckpoint old = current.get();
@@ -369,7 +424,7 @@ public final class BoundedWorkflowRunner {
         return stateAfter(outcome);
     }
     private static WorkflowDelegationProfile profile(WorkflowPolicy policy, Actions actions, String id) {
-        if (!policy.goalMode() || !policy.goal().delegatedProfiles().contains(id))
+        if (policy.goalMode() ? !policy.goal().delegatedProfiles().contains(id) : !(actions.managed() && actions.delegationOnly()))
             throw new SecurityException("WORKFLOW_DELEGATION_DENIED");
         return actions.delegatedProfiles().stream().filter(p -> p.profileId().equals(id)).findFirst()
             .orElseThrow(() -> new SecurityException("WORKFLOW_PROFILE_UNAVAILABLE"));

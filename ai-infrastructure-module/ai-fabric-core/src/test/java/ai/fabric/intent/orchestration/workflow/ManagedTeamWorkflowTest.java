@@ -1,0 +1,139 @@
+package ai.fabric.intent.orchestration.workflow;
+
+import ai.fabric.intent.action.AIActionMetaData;
+import ai.fabric.intent.action.ActionAccessMode;
+import ai.fabric.intent.orchestration.workflow.BoundedWorkflowRunner.*;
+import ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.*;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class ManagedTeamWorkflowTest {
+    final Instant now = BoundedWorkflowRunnerTest.NOW;
+    final Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+    final Request request = new Request("work", "request", "authority", "definition", now.plusSeconds(3600), false);
+    final BoundedWorkflowRunnerTest.Store store = new BoundedWorkflowRunnerTest.Store();
+    final BoundedWorkflowRunner runner = new BoundedWorkflowRunner(store, clock);
+    final WorkflowDelegation initial = new WorkflowDelegation("orders", "Update order", null, null);
+    final WorkflowPolicy quick = new WorkflowPolicy(true, 8, 3, 16, 3, Duration.ofSeconds(120));
+    final WorkflowPolicy goal = new WorkflowPolicy(true, 8, 3, 16, 3, Duration.ofSeconds(120),
+        new WorkflowGoalPolicy(true, Duration.ofHours(1), Duration.ZERO, 4, 3, List.of("orders", "policy")));
+    final WorkflowTeamPolicy settings = new WorkflowTeamPolicy(true, 30, WorkflowTeamPolicy.Discovery.AUTOMATIC, true);
+    final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+    final WorkflowTeamView view = new WorkflowTeamView(mapper, settings);
+
+    class Host extends BoundedWorkflowRunnerTest.Fixture {
+        public boolean managed() { return true; }
+        public boolean delegationOnly() { return true; }
+        public Optional<WorkflowDelegation> initialDelegation() { return Optional.of(initial); }
+        public List<WorkflowDelegationProfile> delegatedProfiles() {
+            return List.of(new WorkflowDelegationProfile("orders", "hash", "Orders", List.of("read","write")),
+                new WorkflowDelegationProfile("policy", "rules", "Policies", List.of("read")));
+        }
+        public void verifyDelegation(WorkflowDelegation task) {}
+        public void verifyDelegatedAction(WorkflowDelegation task, String name, Map<String,Object> args) {}
+    }
+    final Host host = new Host();
+    Decision write() { return new Decision(DecisionType.ACTION, "write", Map.of("value", 31), null, null, null, true, null); }
+    Decision done(String message, String... ids) {
+        return new Decision(DecisionType.COMPLETE, null, null, message, null, null, false, Arrays.asList(ids));
+    }
+    Decision handBack() { return new Decision(DecisionType.HAND_BACK, null, null, "Needs policy", null); }
+    Decision policy() { return new Decision(DecisionType.DELEGATE, null, null, null, null,
+        new WorkflowDelegation("policy", "Check related policy", null, null)); }
+    Planner script(Decision... list) {
+        var queue = new ArrayDeque<>(Arrays.asList(list));
+        return (c,a) -> { a.modelCall(); return queue.remove(); };
+    }
+
+    @ParameterizedTest @ValueSource(booleans={false,true})
+    void trustedFollowUpSkipsSelectionButNeverManagerReview(boolean background) throws Exception {
+        var result = runner.run(request, background ? goal : quick, script(write(), done("wrong","invented"), done("reviewed","work:step:2")), host);
+        assertThat(result.state()).isEqualTo(State.COMPLETE);
+        assertThat(result.message()).isEqualTo("reviewed");
+        assertThat(result.usage()).isEqualTo(new WorkflowAllowance.Usage(2,1,3,1));
+        assertThat(result.activeDelegation()).isNull();
+        assertThat(host.dispatched).containsExactly("work:step:2");
+        assertThat(WorkflowAssignments.preferred(result,"0")).contains("orders");
+        assertThat(WorkflowAssignments.preferred(result,"1")).isEmpty();
+        assertThat(mapper.readValue(mapper.writeValueAsBytes(result), WorkflowCheckpoint.class).activeDelegation()).isNull();
+    }
+
+    @Test void onlyManagerCanDelegateAndAnswer() {
+        var result = runner.run(request, quick, script(handBack(), policy(), done("child report"), done("manager answer")), host);
+        assertThat(result.message()).isEqualTo("manager answer");
+        assertThat(result.steps()).extracting(Step::action).containsExactly("profile:orders","profile:policy");
+        assertThat(WorkflowAssignments.preferred(result,"0")).contains("policy");
+        assertThat(host.dispatched).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"policy", "unknown"})
+    void managerMayNominateOnlyASuccessfulMember(String nomination) {
+        var answer = new Decision(DecisionType.COMPLETE, null, Map.of("followUpProfile", nomination), "reviewed", null);
+        var result = runner.run(request, quick, script(done("orders done"), policy(), done("policy done"), answer), host);
+        assertThat(result.state()).isEqualTo(State.COMPLETE);
+        var next = WorkflowAssignments.preferred(result, "0");
+        if ("policy".equals(nomination)) assertThat(next).contains("policy");
+        else assertThat(next).isEmpty();
+    }
+
+    @Test void handBackLoopDoesNotResetAllowance() {
+        var result = runner.run(request, quick, script(handBack(), policy(), handBack(), policy(),
+            new Decision(DecisionType.NEEDS_INPUT,null,null,"need detail",null)), host);
+        assertThat(result.state()).isEqualTo(State.NEEDS_INPUT);
+        assertThat(result.usage().corrections()).isOne();
+        assertThat(result.steps()).hasSize(2);
+    }
+
+    @Test void discoveryDoesNotExecuteOrBypassVisibility() {
+        var result = runner.run(request, quick, script(
+            new Decision(DecisionType.DESCRIBE_ACTIONS,null,Map.of("names",List.of("read")),null,null),
+            new Decision(DecisionType.DESCRIBE_ACTIONS,null,Map.of("names",List.of("hidden")),null,null)),host);
+        assertThat(result.state()).isEqualTo(State.STOPPED);
+        assertThat(result.steps().getLast().discovery()).isTrue();
+        assertThat(host.dispatched).isEmpty();
+    }
+
+    @Test void lostReplyResumesChildThenReviewsWithoutReplayingWrite() {
+        host.loseReply = true;
+        var stopped = runner.run(request, goal, script(write()),host);
+        assertThat(stopped.state()).isEqualTo(State.PAUSED);
+        var result = runner.resumeGoal(request, goal, script(done("child"), done("reviewed","work:step:2")),host);
+        assertThat(result.message()).isEqualTo("reviewed");
+        assertThat(host.reconciled).isOne();
+        assertThat(host.dispatched).containsExactly("work:step:2");
+    }
+
+    @Test void siblingReceivesOnlyItsOwnEvidenceAndManagerOnlyApprovedSummaries() {
+        var authority = mock(WorkflowExecution.Authority.class);
+        when(authority.requestRevision()).thenReturn("0");
+        var tools = new ArrayList<AIActionMetaData>();
+        for (int i=0;i<16;i++) tools.add(AIActionMetaData.builder().name(i==0?"read":"r"+i)
+            .description("An order").accessMode(ActionAccessMode.READ).parameters(Map.of("key", "public detail")).build());
+        var inner = script(new Decision(DecisionType.ACTION,"read",Map.of(),null,null), handBack(),policy(),
+            new Decision(DecisionType.DESCRIBE_ACTIONS,null,Map.of("names",List.of("read")),null,null),done("child"),done("manager"));
+        var result = runner.run(request, quick, (c,a)->{
+            var input = new LinkedHashMap<String,Object>();
+            var active = c.activeDelegation();
+            view.populate(input,c,authority,tools);
+            if (active == null || active.task().profileId().equals("policy"))
+                assertThat(input.toString()).doesNotContain("value=0");
+            if (active != null && c.steps().getLast().discovery())
+                assertThat((List<?>)input.get("definitions")).hasSize(1);
+            return inner.next(c,a);
+        },host);
+        assertThat(result.message()).isEqualTo("manager");
+    }
+
+    @Test void resumedJournalCannotEscalateReadOnlySpecialist() {
+        var result = runner.run(request, goal, script(handBack(),policy(),write()),host);
+        assertThat(result.state()).isEqualTo(State.STOPPED);
+        assertThat(host.dispatched).isEmpty();
+    }
+}

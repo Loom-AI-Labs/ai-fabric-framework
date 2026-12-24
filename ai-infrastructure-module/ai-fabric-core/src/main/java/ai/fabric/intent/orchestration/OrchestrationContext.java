@@ -146,9 +146,16 @@ public class OrchestrationContext {
     @JsonIgnore
     private ai.fabric.intent.orchestration.workflow.WorkflowExecution workflowExecution;
 
+    @JsonIgnore
+    private ai.fabric.intent.orchestration.workflow.WorkflowContinuity workflowContinuity;
+
     /** Trusted current dispatch identity for receiver-side atomic idempotency. */
     @JsonIgnore
     private String workflowOperationId;
+
+    /** Verified journal entry for this dispatch only, not accepted from model parameters or a caller. */
+    @JsonIgnore
+    private ai.fabric.intent.orchestration.workflow.WorkflowGoalProgress.Delegation workflowAssignment;
 
     /**
      * Backend-frozen history projection for one explicitly owned interactive turn.

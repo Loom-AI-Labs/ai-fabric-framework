@@ -80,6 +80,16 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         default BoundedWorkflowRunner.CompletionFinding validateCompletion(WorkflowCheckpoint checkpoint) { return null; }
         default List<WorkflowDelegationProfile> delegatedProfiles() { return List.of(); }
         default Optional<ConversationTeam> conversationTeam() { return Optional.empty(); }
+        /** Optional trusted starting assignment. A hint is not an access grant. */
+        default Optional<WorkflowContinuity> continuity() { return Optional.empty(); }
+        default Optional<WorkflowDelegation> initialDelegation() { return Optional.empty(); }
+        /** Called only after root completion, under the original conversation owner fence. */
+        default void reviewed(WorkflowCheckpoint checkpoint) {}
+        /** Manager receives only explicitly approved shared evidence; sibling observations stay isolated. */
+        default Map<String, Object> managerEvidence(WorkflowCheckpoint.Step step) { return Map.of(); }
+        /** This may further narrow but must never widen the prepared action evidence. */
+        default Map<String, Object> memoryEvidence(WorkflowCheckpoint.Step step) { return step.observation(); }
+        default String requestRevision() { return "0"; }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
         /** Enforce delegated task/path/source scope on the actual proposed action, not just the root grant. */
         default void verifyDelegatedAction(WorkflowDelegation delegation, String action, Map<String, Object> parameters) {
