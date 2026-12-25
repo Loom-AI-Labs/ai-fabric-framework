@@ -36,7 +36,7 @@ public final class BoundedWorkflowRunner {
                 throw new IllegalArgumentException("Invalid workflow completion finding");
         }
     }
-    public enum DecisionType { ACTION, DELEGATE, HAND_BACK, DESCRIBE_ACTIONS, READ_HISTORY, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
+    public enum DecisionType { ACTION, DELEGATE, STEER, HAND_BACK, DESCRIBE_ACTIONS, READ_HISTORY, WAIT_EXTERNAL, COMPLETE, NEEDS_INPUT, UNSUPPORTED }
     public record Decision(DecisionType type, String action, Map<String, Object> parameters,
                            String message, List<String> questions, WorkflowDelegation delegation,
                            boolean returnAfterSuccess, List<String> effectReferences) {
@@ -99,6 +99,7 @@ public final class BoundedWorkflowRunner {
         default boolean managed() { return false; }
         default java.util.Optional<WorkflowDelegation> initialDelegation() { return java.util.Optional.empty(); }
         default String requestRevision() { return "0"; }
+        default ExternalAssignmentHost externalAssignments() { return null; }
         default boolean externalWaitingAllowed() { return false; }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
         default void verifyDelegatedAction(WorkflowDelegation delegation, String action, Map<String, Object> parameters) {
@@ -240,6 +241,65 @@ public final class BoundedWorkflowRunner {
                         if (policy.maxWrites() > 0 && used.writes() >= policy.maxWrites())
                             throw new WorkflowAllowance.Stop("WORKFLOW_WRITE_LIMIT");
                     }
+                    if (profile != null && profile.external()) {
+                        var host = actions.externalAssignments();
+                        if (!actions.managed() || !policy.goalMode() || !store.acceptsExternalAssignments()
+                            || request.previewOnly() || !pendingDelegation || host == null || !host.eligible(profile))
+                            throw new SecurityException("WORKFLOW_EXTERNAL_ASSIGNMENT_DENIED");
+                        var active = steps.getLast();
+                        actions.verifyDispatch(request);
+                        var receipt = host.advance(delegation);
+                        if (!active.operationId().equals(receipt.assignmentId()))
+                            throw new SecurityException("WORKFLOW_EXTERNAL_RECEIPT_MISMATCH");
+                        long observedRevision = receipt.revision();
+                        if (receipt.state() == ExternalAssignmentHost.State.DECISION) {
+                            // The observed revision stays in trusted code; the planner only gets bounded evidence.
+                            var view = new ArrayList<>(steps);
+                            view.set(view.size() - 1, active.observed(Effect.DISPATCHING, Map.of(
+                                "evidence", receipt.evidence(), "evidenceRefs", receipt.evidenceRefs()), active.code()));
+                            var follow = planner.next(current.get().withSteps(view), allowance);
+                            if (follow.type() == DecisionType.NEEDS_INPUT)
+                                return persist(current.get(), allowance.usage(), steps, State.NEEDS_INPUT,
+                                    follow.message(), follow.questions(), "WORKFLOW_EXTERNAL_INPUT");
+                            if (follow.type() != DecisionType.STEER || follow.message() == null
+                                || follow.message().isBlank() || follow.message().length() > 2048
+                                || follow.effectReferences().isEmpty()
+                                || new java.util.HashSet<>(follow.effectReferences()).size() != follow.effectReferences().size()
+                                || !receipt.evidenceRefs().containsAll(follow.effectReferences()))
+                                throw new PlanningFinding("WORKFLOW_EXTERNAL_STEER_REQUIRED",
+                                    "Use STEER with a message and at least one distinct observed effectReference, or NEEDS_INPUT.", null, false);
+                            allowance.action(true);
+                            store.verifyLease(request.workId());
+                            actions.verifyDispatch(request);
+                            receipt = host.steer(delegation, receipt, follow.message(), follow.effectReferences());
+                            if (!active.operationId().equals(receipt.assignmentId()))
+                                throw new SecurityException("WORKFLOW_EXTERNAL_RECEIPT_MISMATCH");
+                        }
+                        store.verifyLease(request.workId());
+                        actions.verifyAuthority(request, WorkflowBoundary.ASSIGNMENT_RESULT);
+                        switch (receipt.state()) {
+                            case PENDING -> {
+                                return persist(current.get(), allowance.usage(), steps, State.WAITING_EXTERNAL, null, List.of(), null);
+                            }
+                            case INPUT_REQUIRED -> {
+                                return persist(current.get(), allowance.usage(), steps, State.NEEDS_INPUT, receipt.evidence(),
+                                    List.of(receipt.evidence()), "WORKFLOW_EXTERNAL_INPUT");
+                            }
+                            case DECISION -> {
+                                // A newer actionable event may already have arrived while sending the previous instruction.
+                                if (receipt.revision() <= observedRevision) throw new SecurityException("WORKFLOW_EXTERNAL_STEER_UNSETTLED");
+                                continue;
+                            }
+                            case COMPLETED, FAILED, CANCELLED -> {
+                                boolean complete = receipt.state() == ExternalAssignmentHost.State.COMPLETED;
+                                WorkflowAssignments.finish(steps, delegation, complete ? DecisionType.COMPLETE : DecisionType.HAND_BACK,
+                                    receipt.state().name() + ": " + receipt.evidence(), List.of());
+                                current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null,
+                                    current.get().goal().observed(complete, false, null)));
+                                continue;
+                            }
+                        }
+                    }
                     var initialAssignment = actions.managed() && steps.isEmpty() && current.get().stopCode() == null
                         ? actions.initialDelegation() : java.util.Optional.<WorkflowDelegation>empty();
                     if (delegation != null && actions.managed() && allowance.segmentUsage().modelCalls() >= policy.maxModelCalls() - 1) {
@@ -288,6 +348,8 @@ public final class BoundedWorkflowRunner {
                     case HAND_BACK -> WorkflowBoundary.HAND_BACK;
                     default -> WorkflowBoundary.DECISION;
                 });
+                if (decision.type() == DecisionType.STEER)
+                    throw new SecurityException("WORKFLOW_EXTERNAL_STEER_DENIED");
                 if (decision.type() == DecisionType.HAND_BACK && (!actions.managed() || delegation == null))
                     throw new SecurityException("WORKFLOW_HAND_BACK_DENIED");
                 if (decision.type() == DecisionType.READ_HISTORY) {
@@ -341,7 +403,11 @@ public final class BoundedWorkflowRunner {
                     }
                     var selected = profile(policy, actions, decision.delegation().profileId());
                     actions.verifyDelegation(decision.delegation());
-                    allowance.action(false);
+                    if (selected.external() && (!actions.managed() || !policy.goalMode() || !store.acceptsExternalAssignments()
+                        || request.previewOnly() || actions.externalAssignments() == null
+                        || !actions.externalAssignments().eligible(selected)))
+                        throw new SecurityException("WORKFLOW_EXTERNAL_ASSIGNMENT_DENIED");
+                    allowance.action(selected.external());
                     Step step = new Step(request.workId() + ":step:" + (steps.size() + 1), "profile:" + selected.profileId(), false,
                         Map.of("task", decision.delegation().task(), "workReferences", decision.delegation().workReferences(),
                             "sourceReferences", decision.delegation().sourceReferences(), "revision", actions.requestRevision()),

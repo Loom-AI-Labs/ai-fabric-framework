@@ -67,6 +67,62 @@ class ManagedTeamWorkflowTest {
         public void verifyDelegatedAction(WorkflowDelegation task, String name, Map<String,Object> args) {}
     }
     final Host host = new Host();
+    private class RemoteTeam extends Host {
+        final ExternalAssignmentHost port = mock(ExternalAssignmentHost.class);
+        final WorkflowDelegationProfile remote = WorkflowDelegationProfile.external("policy", "rules", "Policies");
+        public ExternalAssignmentHost externalAssignments() { return port; }
+        public List<WorkflowDelegationProfile> delegatedProfiles() {
+            return List.of(super.delegatedProfiles().getFirst(), remote);
+        }
+    }
+
+    @Test void synchronousStoreCannotRunRemoteSpecialists() {
+        var team = new RemoteTeam();
+        when(team.port.eligible(team.remote)).thenReturn(true);
+        assertThat(runner.run(request, goal, script(done("internal"), policy()), team).state())
+            .isEqualTo(State.STOPPED);
+        verify(team.port, never()).advance(any());
+    }
+
+    @Test void internalThenRemoteParkSteerAndHandBackToSameManager() {
+        var team = new RemoteTeam();
+        var durable = new BoundedWorkflowRunnerTest.Store() {
+            public boolean acceptsExternalAssignments() { return true; }
+        };
+        var manager = new BoundedWorkflowRunner(durable, clock);
+        var assigned = "work:step:2";
+        var pending = new ExternalAssignmentHost.Receipt(assigned, 1, ExternalAssignmentHost.State.PENDING, "", List.of());
+        var evidence = new ExternalAssignmentHost.Receipt(assigned, 2, ExternalAssignmentHost.State.DECISION, "trace?", List.of("trace"));
+        var sent = new ExternalAssignmentHost.Receipt(assigned, 3, ExternalAssignmentHost.State.PENDING, "", List.of());
+        var finished = new ExternalAssignmentHost.Receipt(assigned, 4, ExternalAssignmentHost.State.COMPLETED, "ready", List.of("trace"));
+        when(team.port.eligible(team.remote)).thenReturn(true);
+        when(team.port.advance(any())).thenReturn(pending, evidence, finished);
+        when(team.port.steer(any(), eq(evidence), eq("check"), eq(List.of("trace")))).thenReturn(sent);
+        var first = manager.run(request, goal, script(done("internal result"), policy()), team);
+        assertThat(first.state()).isEqualTo(State.WAITING_EXTERNAL);
+        assertThat(manager.run(request, goal, script(), team)).isSameAs(first);
+        verify(team.port).advance(any());
+        durable.checkpoint = first.requestExternalWake();
+        assertThatThrownBy(durable.checkpoint::requestExternalWake).isInstanceOf(IllegalStateException.class);
+        var steer = new Decision(DecisionType.STEER, null, null, "check", null, null, false, List.of("trace"));
+        var second = manager.run(request, goal, script(steer), team);
+        assertThat(second.state()).isEqualTo(State.WAITING_EXTERNAL);
+        verify(team.port).steer(any(), eq(evidence), eq("check"), eq(List.of("trace")));
+        durable.checkpoint = second.requestExternalWake();
+        team.authorized = false;
+        assertThatThrownBy(() -> manager.run(request, goal, script(), team)).hasMessage("DENIED");
+        team.authorized = true;
+        var last = manager.run(request, goal, script(done("manager reviewed both")), team);
+        assertThat(last.state()).isEqualTo(State.COMPLETE);
+        assertThat(last.message()).isEqualTo("manager reviewed both");
+        assertThat(last.steps().getLast().observation()).containsEntry("message", "COMPLETED: ready");
+        assertThat(last.usage().writes()).isEqualTo(2);
+        assertThat(last.deadline()).isEqualTo(first.deadline());
+        assertThat(team.dispatched).isEmpty();
+        verify(team.port, times(3)).advance(any());
+    }
+
+
     Decision write() { return new Decision(DecisionType.ACTION, "write", Map.of("value", 31), null, null, null, true, null); }
     Decision done(String message, String... ids) {
         return new Decision(DecisionType.COMPLETE, null, null, message, null, null, false, Arrays.asList(ids));

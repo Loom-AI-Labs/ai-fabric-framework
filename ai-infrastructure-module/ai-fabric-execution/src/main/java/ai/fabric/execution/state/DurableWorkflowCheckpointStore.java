@@ -18,6 +18,7 @@ public final class DurableWorkflowCheckpointStore implements WorkflowCheckpointS
     private final String invocationId;
     private final String leaseOwner;
     private final boolean externalGoal;
+    private final boolean assignmentParent;
     private final String authorityFingerprint;
     private final String definitionFingerprint;
 
@@ -26,10 +27,11 @@ public final class DurableWorkflowCheckpointStore implements WorkflowCheckpointS
         this.repository = Objects.requireNonNull(repository); this.security = Objects.requireNonNull(security);
         this.mapper = Objects.requireNonNull(mapper).copy(); this.clock = Objects.requireNonNull(clock);
         invocationId = leased.invocationId(); leaseOwner = Objects.requireNonNull(leased.leaseOwner());
-        externalGoal = leased.externalGoal();
+        externalGoal = leased.externalGoal(); assignmentParent = leased.assignmentParent();
         authorityFingerprint = leased.accessFingerprint(); definitionFingerprint = leased.specialistContentHash();
         verifyLease(invocationId);
     }
+    @Override public boolean acceptsExternalAssignments() { return assignmentParent; }
     @Override public boolean externalGoal() { return externalGoal; }
     @Override public void verifyLease(String workId) { current(workId); }
     @Override public Optional<WorkflowCheckpoint> find(String workId) { return decode(current(workId)); }
@@ -94,7 +96,8 @@ public final class DurableWorkflowCheckpointStore implements WorkflowCheckpointS
         var record = repository.findById(invocationId).orElseThrow(() -> new IllegalStateException("WORKFLOW_EXECUTION_MISSING"));
         if (record.status() != ExecutionHandleStatus.RUNNING || !leaseOwner.equals(record.leaseOwner())
             || externalGoal != record.externalGoal()
-            || (record.externalGoal() && !clock.instant().isBefore(record.deadline()))
+            || assignmentParent != record.assignmentParent()
+            || (record.waitCapable() && !clock.instant().isBefore(record.deadline()))
             || record.leaseUntil() == null || !clock.instant().isBefore(record.leaseUntil())
             || !security.sameFingerprint(authorityFingerprint, record.accessFingerprint())
             || !security.sameFingerprint(definitionFingerprint, record.specialistContentHash()))
@@ -103,7 +106,8 @@ public final class DurableWorkflowCheckpointStore implements WorkflowCheckpointS
     }
     private void validate(WorkflowCheckpoint checkpoint, DurableExecutionRecord record) {
         if (!invocationId.equals(checkpoint.workId())
-            || (checkpoint.state() == WorkflowCheckpoint.State.WAITING_EXTERNAL && (!record.externalGoal() || checkpoint.goal() == null))
+            || (checkpoint.state() == WorkflowCheckpoint.State.WAITING_EXTERNAL && (!record.waitCapable()
+                || checkpoint.goal() == null || (assignmentParent && checkpoint.activeDelegation() == null)))
             || !security.sameFingerprint(checkpoint.authorityFingerprint(), authorityFingerprint)
             || !security.sameFingerprint(checkpoint.definitionFingerprint(), definitionFingerprint)
             || !security.sameFingerprint(checkpoint.requestFingerprint(), record.requestFingerprint())

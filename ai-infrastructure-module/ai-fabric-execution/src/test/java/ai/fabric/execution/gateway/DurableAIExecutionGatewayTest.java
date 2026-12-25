@@ -225,6 +225,79 @@ class DurableAIExecutionGatewayTest {
         })).isInstanceOf(UnsupportedOperationException.class).hasMessage("DURABLE_EXTERNAL_TRANSACTION_UNAVAILABLE");
     }
 
+    @Test void conversationAssignmentParksWithoutBecomingMachineWorkAndWakesAfterRestart() {
+        var owner = new TrustedExecutionContext(new ExecutionPrincipal("owner", ExecutionPrincipalType.SERVICE),
+            new ExecutionSubjectRef("conversation","chat-1"), ExecutionSource.APPLICATION,
+            "tenant-1", "test", Set.of("specialist:account-resolver@1"), "origin", NOW);
+        var submission = new GoalExecutionRequest(request(new ResolverInput("Inspect"), "chat-key", owner),
+            GoalExecutionRequest.TEAM_PREFIX + "opaque");
+        var source = dataSource();
+        var repo = new JdbcDurableExecutionRepository(source, true);
+        var security = security();
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        var runner = runner();
+        var calls = new AtomicInteger();
+        var port = mock(ExternalAssignmentHost.class);
+        when(port.eligible(any())).thenReturn(true);
+        when(port.advance(any())).thenAnswer(i -> {
+            WorkflowGoalProgress.Delegation assignment = i.getArgument(0);
+            return new ExternalAssignmentHost.Receipt(assignment.operationId(), calls.incrementAndGet(),
+                ExternalAssignmentHost.State.PENDING, "", List.of());
+        });
+        org.mockito.Mockito.doAnswer(invocation -> {
+            String id = invocation.getArgument(0);
+            var record = repo.findById(id).orElseThrow();
+            assertThat(record.externalGoal()).isFalse();
+            var store = new DurableWorkflowCheckpointStore(repo, security, objectMapper(), clock, record);
+            var work = new BoundedWorkflowRunner.Request(id, record.requestFingerprint(), record.accessFingerprint(),
+                record.specialistContentHash(), record.deadline(), false);
+            var actions = mock(BoundedWorkflowRunner.Actions.class);
+            when(actions.managed()).thenReturn(true);
+            when(actions.delegationOnly()).thenReturn(true);
+            when(actions.requestRevision()).thenReturn("1");
+            when(actions.externalAssignments()).thenReturn(port);
+            when(actions.delegatedProfiles()).thenReturn(List.of(WorkflowDelegationProfile.external("review","hash","Review")));
+            var policy = new WorkflowPolicy(true, 4, 3, 4, 2, Duration.ofSeconds(120),
+                new WorkflowGoalPolicy(true, Duration.ofDays(1), Duration.ZERO, 8, 4, List.of("review")));
+            var checkpoint = new BoundedWorkflowRunner(store, clock).run(work, policy, (c, allowance) ->
+                new BoundedWorkflowRunner.Decision(BoundedWorkflowRunner.DecisionType.DELEGATE, null, null, null, null,
+                    new WorkflowDelegation("review", "Inspect", null, null)), actions);
+            assertThat(checkpoint.state()).isEqualTo(WorkflowCheckpoint.State.WAITING_EXTERNAL);
+            return new AIExecutionResult<>(id, SPECIALIST_ID, AIExecutionStatus.WAITING_EXTERNAL,
+                null, List.of(), Map.of(), null, NOW, NOW);
+        }).when(runner).executeAssigned(anyString(), any());
+        var host = new DurableGoalExecutionHost() {
+            boolean enabled;
+            public boolean acceptsAssignments(GoalExecutionRequest request) { return enabled; }
+            public AIExecutionRequest<?> prepareSubmission(GoalExecutionRequest request) { return request.request(); }
+            public AIExecutionResult<?> executeSegment(GoalExecutionClaim claim, AIExecutionRequest<?> persisted,
+                java.util.function.Function<AIExecutionRequest<?>, AIExecutionResult<?>> execute) {
+                assertThat(claim.externalGoal()).isFalse();
+                return execute.apply(new AIExecutionRequest<>(persisted.specialistId(), persisted.input(), persisted.trustedExecutionContext(),
+                    new ConversationBinding("owner","chat-1"), persisted.deadline(), persisted.idempotencyKey()));
+            }
+            public boolean beforeExternalCommit(GoalExecutionClaim claim, AIExecutionResult<?> result) {
+                assertThat(TransactionSynchronizationManager.hasResource(source)).isTrue();
+                return false;
+            }
+        };
+        var first = gateway(runner, goalRegistry(), repo, security, directExecutor(), clock, 2);
+        first.setDurableGoalExecutionHost(host);
+        assertThat(first.submitGoal(submission).status()).isEqualTo(ExecutionHandleStatus.REJECTED);
+        host.enabled = true;
+        var id = first.submitGoal(submission).invocationId();
+        assertThat(repo.findById(id).orElseThrow().status()).isEqualTo(ExecutionHandleStatus.WAITING_EXTERNAL);
+        var next = gateway(runner, goalRegistry(), new JdbcDurableExecutionRepository(source, false), security, directExecutor(), clock, 2);
+        next.setDurableGoalExecutionHost(host);
+        assertThat(next.wakeExternal(id, context("other","chat-1"))).isFalse();
+        assertThat(next.wakeExternal(id, owner)).isTrue();
+        assertThat(calls.get()).isEqualTo(2);
+        var parked = repo.findById(id).orElseThrow();
+        assertThat(parked.status()).isEqualTo(ExecutionHandleStatus.WAITING_EXTERNAL);
+        assertThat(parked.externalGoal()).isFalse();
+        assertThat(parked.deadline()).isEqualTo(DEADLINE);
+    }
+
     private final class ExternalHost implements DurableGoalExecutionHost {
         final DataSource source;
         final JdbcDurableExecutionRepository repository;

@@ -104,7 +104,7 @@ public final class DurableExecutionPayloadCodec {
         );
         if (!Objects.equals(optional(payload, "goalAuthorityReference"), record.goalAuthorityReference())
             || Boolean.TRUE.equals(payload.get("externalGoal")) != record.externalGoal()
-            || (record.externalGoal() && !record.deadline().equals(instant(payload, "deadline"))))
+            || (record.waitCapable() && !record.deadline().equals(instant(payload, "deadline"))))
             throw new SecurityException("DURABLE_GOAL_AUTHORITY_BINDING_MISMATCH");
         return payload;
     }

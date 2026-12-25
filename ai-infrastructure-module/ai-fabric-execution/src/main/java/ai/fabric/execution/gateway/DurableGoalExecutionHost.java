@@ -4,6 +4,8 @@ import java.util.function.Function;
 
 /** Restores fresh application authority and canonical conversation state on each durable claim. */
 public interface DurableGoalExecutionHost {
+    /** Opt in only for an authenticated conversation with a protected, message-bound assignment grant. */
+    default boolean acceptsAssignments(GoalExecutionRequest request) { return false; }
     /** Validate authority and return persistable input without credentials or a process-local snapshot. */
     AIExecutionRequest<?> prepareSubmission(GoalExecutionRequest request);
     /** Bind verified current authority around execute.apply(restoredRequest), then release host resources. */

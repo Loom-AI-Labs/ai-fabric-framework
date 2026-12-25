@@ -80,6 +80,11 @@ public record DurableExecutionRecord(
             goalAuthorityReference, nextEligibleAt, goalNotificationPending, externalGoal);
     }
 
+    public boolean assignmentParent() {
+        return !externalGoal && goalAuthorityReference != null
+            && goalAuthorityReference.startsWith(ai.fabric.execution.gateway.GoalExecutionRequest.TEAM_PREFIX);
+    }
+    public boolean waitCapable() { return externalGoal || assignmentParent(); }
     public boolean goalExecution() { return goalAuthorityReference != null; }
 
     public DurableExecutionRecord withGoalAuthority(String reference) {
@@ -97,7 +102,7 @@ public record DurableExecutionRecord(
 
     /** Release the claim without spending a recovery attempt; wake never resets prior crash history. */
     public DurableExecutionRecord externalWait(String result, String checkpoint, boolean wake, Instant now) {
-        if (!externalGoal || !now.isBefore(deadline) || checkpoint == null
+        if (!waitCapable() || !now.isBefore(deadline) || checkpoint == null
             || (status != ExecutionHandleStatus.RUNNING && !(wake && status == ExecutionHandleStatus.WAITING_EXTERNAL)))
             throw new IllegalStateException("Invalid external wait transition");
         return new DurableExecutionRecord(invocationId, specialistId, specialistContentHash, accessFingerprint,
@@ -105,7 +110,7 @@ public record DurableExecutionRecord(
             wake ? ExecutionHandleStatus.QUEUED : ExecutionHandleStatus.WAITING_EXTERNAL, null,
             deadline, createdAt, now, null, expiresAt, null, null,
             status == ExecutionHandleStatus.RUNNING ? Math.max(0, attemptCount - 1) : attemptCount, version + 1,
-            checkpoint, goalAuthorityReference, null, true, true);
+            checkpoint, goalAuthorityReference, null, true, externalGoal);
     }
 
     public DurableExecutionRecord goalTransition(ExecutionHandleStatus newStatus, String result, String reason,
@@ -122,7 +127,7 @@ public record DurableExecutionRecord(
 
     public DurableExecutionRecord controlled(ExecutionHandleStatus newStatus, String result, String checkpoint,
         String reason, Instant now, Duration retention) {
-        boolean expired = externalGoal && newStatus == ExecutionHandleStatus.EXPIRED && !now.isBefore(deadline);
+        boolean expired = waitCapable() && newStatus == ExecutionHandleStatus.EXPIRED && !now.isBefore(deadline);
         if (!goalExecution() || terminal() || (newStatus == ExecutionHandleStatus.QUEUED && status != ExecutionHandleStatus.PAUSED)
             || (!expired && newStatus != ExecutionHandleStatus.QUEUED
             && newStatus != ExecutionHandleStatus.PAUSED && newStatus != ExecutionHandleStatus.CANCELLED))
@@ -176,7 +181,7 @@ public record DurableExecutionRecord(
         );
         Objects.requireNonNull(status, "status is required");
         if ((externalGoal && (goalAuthorityReference == null || goalAuthorityReference.isBlank()))
-            || (status == ExecutionHandleStatus.WAITING_EXTERNAL && (!externalGoal || leaseOwner != null
+            || (status == ExecutionHandleStatus.WAITING_EXTERNAL && (!(externalGoal || goalAuthorityReference != null && goalAuthorityReference.startsWith(ai.fabric.execution.gateway.GoalExecutionRequest.TEAM_PREFIX)) || leaseOwner != null
                 || nextEligibleAt != null || protectedWorkflowCheckpoint == null)))
             throw new IllegalArgumentException("An external wait requires an unleased, bound goal checkpoint");
         failureReason = normalizeOptional(failureReason);
@@ -267,7 +272,7 @@ public record DurableExecutionRecord(
     ) {
         workerId = requireText(workerId, "workerId");
         Objects.requireNonNull(now, "now is required");
-        if (externalGoal && !claimable(now, Integer.MAX_VALUE))
+        if (waitCapable() && !claimable(now, Integer.MAX_VALUE))
             throw new IllegalStateException("External goal is not eligible for a claim");
         Objects.requireNonNull(
             newLeaseUntil,

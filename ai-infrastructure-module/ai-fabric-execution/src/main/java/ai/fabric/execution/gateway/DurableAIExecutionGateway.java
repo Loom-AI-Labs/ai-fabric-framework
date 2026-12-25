@@ -126,12 +126,14 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
     @Override public ExecutionHandle submitGoal(GoalExecutionRequest goal) {
         Objects.requireNonNull(goal);
         if (goalHost == null) return rejected(invocationId(), goal.request().deadline(), "DURABLE_GOAL_HOST_UNAVAILABLE");
-        if (goal.externalGoal() && !repository.supportsExternalGoals())
+        if ((goal.externalGoal() || goal.assignmentParent()) && !repository.supportsExternalGoals())
             return rejected(invocationId(), goal.request().deadline(), "DURABLE_EXTERNAL_TRANSACTION_UNAVAILABLE");
         try {
             var prepared = Objects.requireNonNull(goalHost.prepareSubmission(goal));
             if (!sameIdentity(goal.request(), prepared) || prepared.conversationBinding() != null
-                || (goal.externalGoal() && !validExternalSubmission(goal.request(), prepared))
+                || ((goal.externalGoal() || goal.assignmentParent()) && !validExternalSubmission(goal.request(), prepared))
+                || (goal.assignmentParent() && (prepared.trustedExecutionContext().source() != ExecutionSource.APPLICATION
+                    || !goalHost.acceptsAssignments(goal)))
                 || prepared.trustedExecutionContext().subject() == null)
                 return rejected(invocationId(), goal.request().deadline(), "DURABLE_GOAL_AUTHORITY_INVALID");
             return submitPrepared(prepared, goal.authorityReference(), goal.externalGoal());
@@ -170,7 +172,7 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             );
             // Persist a narrowing precision shared by JDBC TIMESTAMP implementations.
             if (goalAuthority != null) deadline = deadline.truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
-            if (externalGoal && (!clock.instant().isBefore(deadline) || deadline.isAfter(request.deadline())))
+            if ((externalGoal || goalAuthority != null && goalAuthority.startsWith(GoalExecutionRequest.TEAM_PREFIX)) && (!clock.instant().isBefore(deadline) || deadline.isAfter(request.deadline())))
                 return rejected(invocationId, deadline, "WORKFLOW_GOAL_DEADLINE");
             if (goalAuthority == null) submissionPolicy.validate(request, specialist);
             else if (!specialist.definition().executionProfile().workflowPolicy().goalMode())
@@ -303,7 +305,7 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
             var current = repository.findById(invocationId).orElse(null);
             if (current == null || !current.goalExecution() || current.terminal() || !authorized(current, context)) return false;
             Instant now = clock.instant();
-            if (current.externalGoal() && !now.isBefore(current.deadline())) {
+            if (current.waitCapable() && !now.isBefore(current.deadline())) {
                 expireGoal(current, now);
                 return false;
             }
@@ -451,7 +453,7 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
         for (DurableExecutionRecord record :
             repository.findRecoverable(now, recoveryBatchSize)) {
             if (!now.isBefore(record.deadline())) {
-                if (record.externalGoal()) {
+                if (record.waitCapable()) {
                     if (expireGoal(record, now)) deadlines++;
                     continue;
                 }
@@ -559,16 +561,19 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
                     else {
                         var claim = goalClaim(claimed);
                         String inputHash = security.canonicalHash(request.input());
-                        if (claimed.externalGoal() && !security.sameFingerprint(claimed.requestFingerprint(),
-                            requestFingerprint(request, claim.authorityReference(), true)))
+                        if (claimed.waitCapable() && !security.sameFingerprint(claimed.requestFingerprint(),
+                            requestFingerprint(request, claim.authorityReference(), claimed.externalGoal())))
                             throw new SecurityException("DURABLE_GOAL_INPUT_CONFLICT");
-                        if (claimed.externalGoal() && claimed.attemptCount() > 1 && !recoverInterruptedWait(claimed)) return;
+                        if (claimed.waitCapable() && claimed.attemptCount() > 1 && !recoverInterruptedWait(claimed)) return;
                         result = goalHost.executeSegment(claim, request, restored -> {
                             if (!sameIdentity(request, restored) || !security.sameFingerprint(inputHash,
                                 security.canonicalHash(restored.input())) || restored.deadline() == null || restored.deadline().isAfter(claimed.deadline()))
                                 throw new SecurityException("DURABLE_GOAL_RESTORATION_CONFLICT");
-                            if (claimed.externalGoal() && (!claimed.deadline().equals(restored.deadline())
-                                || restored.conversationBinding() != null || !clock.instant().isBefore(claimed.deadline())
+                            if (claimed.waitCapable() && (!claimed.deadline().equals(restored.deadline())
+                                || (restored.conversationBinding() != null) != claimed.assignmentParent()
+                                || (claimed.assignmentParent() && (!restored.conversationBinding().userId().equals(
+                                    restored.trustedExecutionContext().initiator().principalId()) || !restored.conversationBinding().conversationId()
+                                    .equals(restored.trustedExecutionContext().subject().subjectId()))) || !clock.instant().isBefore(claimed.deadline())
                                 || !ownsLease(claimed, repository.findById(invocationId).orElse(null))))
                                 throw new SecurityException("DURABLE_EXTERNAL_CLAIM_INVALID");
                             return runner.executeAssigned(claimed.invocationId(), restored);
@@ -693,7 +698,7 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
     private void persistResult(DurableExecutionRecord claimed, AIExecutionResult<?> result) {
         try {
             DurableExecutionRecord next;
-            if (claimed.externalGoal()) {
+            if (claimed.waitCapable()) {
                 next = commitExternalResult(claimed, result).orElse(null);
                 if (next == null) return;
             } else {
@@ -892,8 +897,8 @@ public final class DurableAIExecutionGateway implements AIExecutionGateway {
         canonical.put("input", request.input());
         canonical.put("conversationBinding", request.conversationBinding());
         if (goalAuthority != null) canonical.put("goalAuthority", goalAuthority);
-        if (externalGoal) {
-            canonical.put("externalGoal", true);
+        if (externalGoal || goalAuthority != null && goalAuthority.startsWith(GoalExecutionRequest.TEAM_PREFIX)) {
+            canonical.put("externalGoal", externalGoal);
             canonical.put("source", request.trustedExecutionContext().source().name());
             canonical.put("scopes", request.trustedExecutionContext().grantedScopes().stream().sorted().toList());
         }

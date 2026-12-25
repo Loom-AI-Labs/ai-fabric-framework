@@ -57,7 +57,7 @@ public final class JdbcDurableExecutionRepository
         UnaryOperator<DurableExecutionRecord> transition) {
         return externalCommit.execute(tx -> {
             var current = queryOne("SELECT " + SELECT_COLUMNS + " FROM " + TABLE
-                + " WHERE invocation_id = ? AND external_goal = TRUE FOR UPDATE", invocationId);
+                + " WHERE invocation_id = ? AND (external_goal = TRUE OR goal_authority_reference LIKE 'team-assignment-%') FOR UPDATE", invocationId);
             if (current.isEmpty()) return Optional.empty();
             var next = transition.apply(current.get());
             if (next == null || !compareAndSet(current.get(), next)) {
@@ -209,7 +209,7 @@ public final class JdbcDurableExecutionRepository
                 + " WHERE status = ?"
                 + " OR (status = ? AND lease_until <= ?)"
                 + " OR (status = ? AND (next_eligible_at IS NULL OR next_eligible_at <= ?))"
-                + " OR (external_goal = TRUE AND deadline <= ? AND status IN ('RUNNING','WAITING_EXTERNAL','PAUSED','YIELDED','WAITING_FOR_INPUT'))"
+                + " OR ((external_goal = TRUE OR goal_authority_reference LIKE 'team-assignment-%') AND deadline <= ? AND status IN ('RUNNING','WAITING_EXTERNAL','PAUSED','YIELDED','WAITING_FOR_INPUT'))"
                 + " ORDER BY updated_at ASC LIMIT ?",
             this::map,
             ExecutionHandleStatus.QUEUED.name(),

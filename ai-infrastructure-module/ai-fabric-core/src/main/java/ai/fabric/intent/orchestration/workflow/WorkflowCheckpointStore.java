@@ -11,6 +11,9 @@ public interface WorkflowCheckpointStore {
     /** Immutable host kind of the leased execution. Active-turn and ordinary stores cannot park. */
     default boolean externalGoal() { return false; }
 
+    /** Non-machine goals require a separate host-authenticated durable assignment binding. */
+    default boolean acceptsExternalAssignments() { return false; }
+
     /** Verify the host execution's lease or active-turn guard before dispatch. */
     void verifyLease(String workId);
     Optional<WorkflowCheckpoint> find(String workId);

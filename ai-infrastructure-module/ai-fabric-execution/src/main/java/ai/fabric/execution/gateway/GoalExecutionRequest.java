@@ -8,6 +8,10 @@ public record GoalExecutionRequest(AIExecutionRequest<?> request, String authori
         this(request, authorityReference, false);
     }
 
+    // A distinct, host-approved conversation authority; never a machine grant.
+    public static final String TEAM_PREFIX = "team-assignment-";
+    public boolean assignmentParent() { return !externalGoal && authorityReference.startsWith(TEAM_PREFIX); }
+
     public GoalExecutionRequest {
         Objects.requireNonNull(request);
         if (authorityReference == null || authorityReference.isBlank() || authorityReference.length() > 512)

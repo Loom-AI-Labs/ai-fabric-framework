@@ -27,10 +27,16 @@ public record ConversationTeam(String definitionHash, String managerInstructions
     }
 
     public List<WorkflowDelegationProfile> authorizedProfiles(EffectiveCapabilityProfile caller) {
-        return members.stream().map(Member::profile).map(p -> new WorkflowDelegationProfile(
+        return authorizedProfiles(caller, null);
+    }
+
+    public List<WorkflowDelegationProfile> authorizedProfiles(EffectiveCapabilityProfile caller, ExternalAssignmentHost host) {
+        return members.stream().map(Member::profile)
+            .filter(p -> !p.external() || host != null && host.eligible(p))
+            .map(p -> p.external() ? p : new WorkflowDelegationProfile(
             p.profileId(), p.definitionFingerprint(), p.instructions(), p.allowedActions().stream()
                 .filter(caller::isActionVisible)
                 .filter(name -> caller.canExecuteReadAction(name) || caller.canProposeWriteAction(name))
-                .toList())).filter(p -> !p.allowedActions().isEmpty()).toList();
+                .toList())).filter(p -> p.external() || !p.allowedActions().isEmpty()).toList();
     }
 }
