@@ -122,6 +122,39 @@ by default. `INTERRUPT_AI` advances the control epoch without closing the owned
 conversation. Application erasure should retain closed ownership tombstones and
 independent financial records while removing private content.
 
+## Nested inputs and repair
+
+For a typed action, use `AIActionParamSchema.items` for an array and
+`properties` plus `requiredProperties` for each closed object. A child can
+declare `requiredWhen`: the property must be present if any named sibling
+has one of the listed literal string values. A child's existing type and
+null rules still apply. For example, the schema below requires an amount
+on an ADD line, without imposing it on DELETE:
+
+```java
+var line = AIActionParamSchema.builder().type(AIActionParamType.OBJECT)
+    .requiredProperties(List.of("kind"))
+    .properties(Map.of(
+        "kind", AIActionParamSchema.builder().type(AIActionParamType.STRING)
+            .allowedValues(List.of("ADD", "DELETE")).build(),
+        "amount", AIActionParamSchema.builder().type(AIActionParamType.NUMBER)
+            .requiredWhen(Map.of("kind", List.of("ADD"))).build()))
+    .example(Map.of("kind", "ADD", "amount", 1)).build();
+```
+
+Examples must be public, synthetic and appropriate to the action. They are
+not defaults, approvals or evidence. Test them against the declared contract.
+For small teams the prompt can omit empty schema metadata before switching
+to summary/discovery; the execution contract and prompt limits do not change.
+
+An INVALID typed input can produce `parameterFeedback` in the rejected step's
+observation. The first actionable object can report its position, missing
+fields, unexpected short identifiers and applicable enum choices. This
+does not echo values or parse provider/receiver error text. The planner
+chooses the repair. No aliases are inferred, no operations are replayed and
+the existing correction limits continue to apply. Native JSON Schema,
+receiver validation, denial and unknown-outcome handling are separate.
+
 ## Declared Completion Contracts
 
 A trusted host can optionally implement `WorkflowExecution.Authority.validateCompletion`.
