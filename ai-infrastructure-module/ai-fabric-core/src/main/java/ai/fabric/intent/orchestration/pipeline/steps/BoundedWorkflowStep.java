@@ -168,7 +168,8 @@ public class BoundedWorkflowStep implements PipelineStep {
                 };
                 String code = outcome.publicFailure() == null ? null : outcome.publicFailure().reason();
                 return new BoundedWorkflowRunner.Outcome(effect,
-                    authority.observation(metadata, actionContext, outcome), code,
+                    WorkflowParameterFeedback.observe(metadata, step.parameters(), outcome,
+                        authority.observation(metadata, actionContext, outcome)), code,
                     outcome.status() == GovernedActionInvocationStatus.INVALID
                         || (outcome.status() == GovernedActionInvocationStatus.FAILED
                             && authority.isCorrectableNoncommittedFailure(metadata, actionContext, outcome))

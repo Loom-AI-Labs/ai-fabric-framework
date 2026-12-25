@@ -93,6 +93,23 @@ public class AIActionParamSchema {
 
     private String evidenceFallbackPolicy;
 
+    /** Static, public, synthetic example. Never an executable default or a source of authority. */
+    private Object example;
+
+    /** Require this property to be present when a named sibling has one of these literal values. */
+    private Map<String, List<String>> requiredWhen;
+
+    // Keep the original constructor descriptor for existing compiled action contributors.
+    public AIActionParamSchema(String name, String description, AIActionParamType type, Boolean required,
+            Boolean batchTargets, AIActionParamSchema items, Map<String, AIActionParamSchema> properties,
+            List<String> requiredProperties, String pattern, List<String> allowedValues, Long min, Long max,
+            Object defaultValue, String visibility, Boolean askUser, Map<String, Object> resolveFrom,
+            Boolean evidenceBound, List<String> evidenceKeys, String evidenceFallbackPolicy) {
+        this(name, description, type, required, batchTargets, items, properties, requiredProperties, pattern,
+            allowedValues, min, max, defaultValue, visibility, askUser, resolveFrom, evidenceBound, evidenceKeys,
+            evidenceFallbackPolicy, null, null);
+    }
+
     public void setProperties(Map<String, AIActionParamSchema> properties) {
         this.properties = properties == null ? Collections.emptyMap() : Map.copyOf(properties);
     }

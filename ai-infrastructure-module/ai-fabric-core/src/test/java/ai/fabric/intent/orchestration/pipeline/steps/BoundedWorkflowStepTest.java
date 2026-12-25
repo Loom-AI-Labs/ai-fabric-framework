@@ -7,6 +7,7 @@ import ai.fabric.core.AICoreService;
 import ai.fabric.dto.AIGenerationRequest;
 import ai.fabric.dto.AIGenerationResponse;
 import ai.fabric.intent.action.*;
+import ai.fabric.intent.action.invocation.*;
 import ai.fabric.intent.orchestration.OrchestrationContext;
 import ai.fabric.intent.orchestration.control.OrchestrationTurnGuard;
 import ai.fabric.intent.orchestration.OrchestrationResultType;
@@ -117,6 +118,58 @@ class BoundedWorkflowStepTest {
         assertThat(result.getData()).containsKey("workflow");
         assertThat(store.value.usage().modelCalls()).isEqualTo(2);
     }
+    @Test void declaredBatchContractRepairsThroughExistingLoopWithoutRewritingInputsOrLeakingValues() throws Exception {
+        var fields = new java.util.LinkedHashMap<>(write.getParameterSchemas());
+        var item = AIActionParamSchema.builder().type(AIActionParamType.OBJECT)
+            .requiredProperties(List.of("kind")).properties(Map.of(
+                "kind", AIActionParamSchema.builder().type(AIActionParamType.STRING).allowedValues(List.of("ADD", "DELETE")).build(),
+                "amount", AIActionParamSchema.builder().type(AIActionParamType.NUMBER)
+                    .requiredWhen(Map.of("kind", List.of("ADD"))).build()))
+            .example(Map.of("kind", "ADD", "amount", 1)).build();
+        fields.put("lines", AIActionParamSchema.builder().type(AIActionParamType.ARRAY).items(item).build());
+        write.setParameterSchemas(fields);
+        write.setRequiredParameters(Set.of("operationId", "lines"));
+        doReturn(ActionResult.builder().success(true).build()).when(writer).executeAction(anyMap(), any());
+        replies.add("""
+            {"type":"ACTION","action":"save_draft","parameters":{"lines":[{"k":"never-echo-me","amount":2}]}}
+            """);
+        replies.add("""
+            {"type":"ACTION","action":"save_draft","parameters":{"lines":[{"kind":"ADD","amount":2},{"kind":"DELETE"}]}}
+            """);
+        replies.add("{\"type\":\"COMPLETE\",\"message\":\"Saved.\"}");
+        assertThat(step.process(context).getIntentResult().isSuccess()).isTrue();
+        assertThat(store.value.usage().corrections()).isEqualTo(1);
+        assertThat(store.value.steps().getFirst().effect()).isEqualTo(WorkflowCheckpoint.Effect.REJECTED);
+        var finding = mapper.valueToTree(store.value.steps().getFirst().observation()).path("parameterFeedback");
+        assertThat(finding.path("location").asText()).isEqualTo("parameters.lines[0]");
+        assertThat(finding.at("/missingRequiredFields/0").asText()).isEqualTo("kind");
+        assertThat(finding.at("/unexpectedFields/0").asText()).isEqualTo("k");
+        assertThat(finding.at("/allowedValues/kind/1").asText()).isEqualTo("DELETE");
+        assertThat(finding.toString()).doesNotContain("never-echo-me", "operationId");
+        var request = org.mockito.ArgumentCaptor.forClass(AIGenerationRequest.class);
+        verify(core, times(3)).generateContent(request.capture(), any());
+        assertThat(request.getAllValues().get(1).getPrompt()).contains("parameterFeedback", "example", "requiredWhen");
+        verify(writer, times(1)).executeAction(argThat(args -> args.get("lines").equals(
+            List.of(Map.of("kind", "ADD", "amount", 2), Map.of("kind", "DELETE")))), any());
+    }
+
+    @Test void permissionFailuresAndHiddenParametersNeverBecomeRepairMaterial() {
+        var failure = new ActionInvocationFailure("ACTION_PARAMETER_INVALID", "private text", false);
+        var invalid = new GovernedActionInvocationOutcome(GovernedActionInvocationStatus.INVALID, null, failure);
+        var rejected = Map.<String,Object>of("code", "REJECTED");
+        assertThat(WorkflowParameterFeedback.observe(write, Map.of(), invalid, rejected)).isSameAs(rejected);
+        for (var status : GovernedActionInvocationStatus.values()) {
+            if (status == GovernedActionInvocationStatus.INVALID) continue;
+            var outcome = new GovernedActionInvocationOutcome(status, null, failure);
+            assertThat(WorkflowParameterFeedback.observe(write, Map.of("extra", "hidden"), outcome, rejected)).isSameAs(rejected);
+        }
+        var finding = WorkflowParameterFeedback.observe(write,
+            Map.of("operationId", "server-reference", "extra", "value-not-in-feedback"), invalid, rejected);
+        assertThat(finding).containsEntry("code", "REJECTED");
+        assertThat(finding.toString()).contains("extra").doesNotContain("private text", "server-reference",
+            "operationId", "value-not-in-feedback");
+    }
+
     @Test void sameGuardRunsOnceAtEachBoundaryNotOncePerWorkflow() {
         var guard = mock(OrchestrationTurnGuard.class);
         context.getOrchestrationContext().setOrchestrationTurnGuard(guard);

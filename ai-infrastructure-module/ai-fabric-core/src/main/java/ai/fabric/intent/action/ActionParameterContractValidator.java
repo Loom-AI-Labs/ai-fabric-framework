@@ -267,11 +267,7 @@ public final class ActionParameterContractValidator {
         Map<String, AIActionParamSchema> properties = schema.getProperties() == null
             ? Map.of()
             : schema.getProperties();
-        List<String> missing = schema.getRequiredProperties() == null
-            ? List.of()
-            : schema.getRequiredProperties().stream()
-                .filter(name -> missing(object.get(name)))
-                .toList();
+        List<String> missing = missingProperties(schema, object);
         if (!missing.isEmpty()) {
             throw invalid(
                 "ACTION_PARAMETER_INVALID",
@@ -305,6 +301,24 @@ public final class ActionParameterContractValidator {
                 depth + 1
             );
         }
+    }
+
+    /** Same required-field decision for dispatch and bounded, post-rejection feedback. */
+    public static List<String> missingProperties(AIActionParamSchema schema, Map<?, ?> object) {
+        var missing = new ArrayList<String>();
+        if (schema.getRequiredProperties() != null) {
+            for (String name : schema.getRequiredProperties()) {
+                if (missing(object.get(name))) missing.add(name);
+            }
+        }
+        // A receiver can require a payload or identity for one operation but not another.
+        // Presence is distinct from value: the child's own schema determines nullability.
+        if (schema.getProperties() != null) schema.getProperties().forEach((name, child) -> {
+            if (object.containsKey(name) || child == null || child.getRequiredWhen() == null || missing.contains(name)) return;
+            if (child.getRequiredWhen().entrySet().stream().anyMatch(rule ->
+                object.get(rule.getKey()) instanceof String value && rule.getValue().contains(value))) missing.add(name);
+        });
+        return List.copyOf(missing);
     }
 
     private static void validateArray(String path,

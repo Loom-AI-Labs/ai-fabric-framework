@@ -1,6 +1,8 @@
 package ai.fabric.intent.orchestration.workflow;
 
 import ai.fabric.intent.action.AIActionMetaData;
+import ai.fabric.intent.action.AIActionParamSchema;
+import ai.fabric.intent.action.AIActionParamType;
 import ai.fabric.intent.action.ActionAccessMode;
 import ai.fabric.intent.orchestration.workflow.BoundedWorkflowRunner.*;
 import ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.*;
@@ -26,6 +28,32 @@ class ManagedTeamWorkflowTest {
     final WorkflowTeamPolicy settings = new WorkflowTeamPolicy(true, 30, WorkflowTeamPolicy.Discovery.AUTOMATIC, true);
     final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
     final WorkflowTeamView view = new WorkflowTeamView(mapper, settings);
+
+    @Test void smallCataloguePreservesNestedExamplesAndRulesWhenEmptyMetadataCrossesInlineLimit() throws Exception {
+        var properties = new LinkedHashMap<String,AIActionParamSchema>();
+        for (int i = 0; i < 60; i++) properties.put("field" + i, AIActionParamSchema.builder()
+            .name("field" + i).type(AIActionParamType.STRING).build());
+        var schema = AIActionParamSchema.builder().type(AIActionParamType.OBJECT)
+            .properties(properties).requiredProperties(List.of("field1"))
+            .example(Map.of("field1", "sample")).build();
+        var visible = List.of(AIActionMetaData.builder().name("write").accessMode(ActionAccessMode.WRITE_ONLY)
+            .parameterSchemas(Map.of("item", schema)).build());
+        assertThat(mapper.writeValueAsBytes(visible).length).isGreaterThan(8192);
+        var authority = mock(WorkflowExecution.Authority.class);
+        when(authority.requestRevision()).thenReturn("0");
+        runner.run(request, quick, (work, allowance) -> {
+            if (work.activeDelegation() == null) return done("review");
+            var input = new LinkedHashMap<String,Object>();
+            view.populate(input, work, authority, visible);
+            assertThat(input).doesNotContainKey("schemaDiscovery");
+            var projected = mapper.valueToTree(input).at("/actions/0/parameterSchemas/item");
+            assertThat(projected.at("/example/field1").asText()).isEqualTo("sample");
+            assertThat(projected.at("/requiredProperties/0").asText()).isEqualTo("field1");
+            assertThat(projected.path("properties").size()).isEqualTo(60);
+            return done("child");
+        }, new Host());
+        assertThat(schema.getProperties()).hasSize(60);
+    }
 
     class Host extends BoundedWorkflowRunnerTest.Fixture {
         public boolean managed() { return true; }

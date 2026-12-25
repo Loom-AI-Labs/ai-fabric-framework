@@ -2,7 +2,9 @@ package ai.fabric.intent.orchestration.workflow;
 
 import ai.fabric.intent.action.AIActionMetaData;
 import ai.fabric.intent.orchestration.workflow.WorkflowCheckpoint.Step;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
 
 /** Per-call projection of authorized metadata and prepared evidence. Nothing here authorizes dispatch. */
@@ -70,9 +72,22 @@ public final class WorkflowTeamView {
         var definitions = visible.stream().sorted(Comparator.comparing(AIActionMetaData::getName)).toList();
         int room = Math.min(48000, Math.max(0, 100000 - size(input)));
         boolean full = policy.discovery() == WorkflowTeamPolicy.Discovery.FULL;
-        if ((full || definitions.size() <= 12) && size(definitions) <= (full ? room : Math.min(8192, room))) {
-            input.put("actions", definitions);
-            return;
+        if (full || definitions.size() <= 12) {
+            int limit = full ? room : Math.min(8192, room);
+            int bytes = size(definitions);
+            if (bytes <= limit) {
+                input.put("actions", definitions);
+                return;
+            }
+            // Omit only empty, default metadata in the prompt, never business data or native schemas.
+            if (bytes <= 48000) {
+                JsonNode compact = mapper.valueToTree(definitions);
+                compact.forEach(action -> action.path("parameterSchemas").forEach(WorkflowTeamView::omitEmptyMetadata));
+                if (size(compact) <= limit) {
+                    input.put("actions", compact);
+                    return;
+                }
+            }
         }
         var summaries = definitions.stream().map(action -> {
             var purpose = Objects.toString(action.getDescription(), "");
@@ -100,6 +115,16 @@ public final class WorkflowTeamView {
         }
         input.put("definitions", details);
         if (!omitted.isEmpty()) input.put("definitionsNotLoaded", omitted);
+    }
+
+    private static void omitEmptyMetadata(JsonNode node) {
+        if (!(node instanceof ObjectNode schema)) return;
+        for (String field : List.of("properties", "requiredProperties", "allowedValues", "evidenceKeys", "resolveFrom")) {
+            JsonNode value = schema.get(field);
+            if (value != null && value.isContainerNode() && value.isEmpty()) schema.remove(field);
+        }
+        schema.path("properties").forEach(WorkflowTeamView::omitEmptyMetadata);
+        omitEmptyMetadata(schema.get("items"));
     }
 
     private Map<String, Object> memory(WorkflowCheckpoint view, boolean manager, WorkflowExecution.Authority authority) {
