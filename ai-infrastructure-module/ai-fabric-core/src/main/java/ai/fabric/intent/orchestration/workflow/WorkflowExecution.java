@@ -23,15 +23,14 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
     public WorkflowModelCallScope openModelScope(Clock clock) {
         var inherited = WorkflowModelCallScope.current();
         if (inherited.isPresent()) return WorkflowModelCallScope.open(inherited.orElseThrow());
-        authority.verify(request); checkpoints.verifyLease(request.workId());
+        verify(WorkflowBoundary.SCOPE_OPEN); checkpoints.verifyLease(request.workId());
         var checkpoint = new BoundedWorkflowRunner(checkpoints, clock).prepare(request, policy, authority.resumeGoal());
         if (!checkpoint.requestFingerprint().equals(request.requestFingerprint())
             || !checkpoint.authorityFingerprint().equals(request.authorityFingerprint())
             || !checkpoint.definitionFingerprint().equals(request.definitionFingerprint()))
             throw new IllegalArgumentException("WORKFLOW_REPLAY_CONFLICT");
         var allowance = new WorkflowAllowance(policy, checkpoint.deadline(), clock, checkpoint.usage(), checkpoint.goal(), (usage, kind) -> {
-            if (kind.localCheckpoint()) authority.verifyCheckpointAndGetGuard(request);
-            else authority.verify(request);
+            verify(kind.boundary);
             checkpoints.verifyLease(request.workId());
             for (int attempt = 0; attempt < 3; attempt++) {
                 var old = checkpoints.find(request.workId()).orElseThrow();
@@ -44,6 +43,24 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         });
         return WorkflowModelCallScope.open(allowance);
     }
+    @FunctionalInterface
+    public interface BoundaryVerifier {
+        OrchestrationTurnGuard verify(BoundedWorkflowRunner.Request request, WorkflowBoundary boundary);
+    }
+
+    public void verify(WorkflowBoundary boundary) {
+        var verifier = authority.boundaryVerifier();
+        if (verifier != null) verifier.verify(request, boundary);
+        else if (boundary.checkpoint()) authority.verifyCheckpointAndGetGuard(request);
+        else authority.verify(request);
+    }
+
+    public OrchestrationTurnGuard verifyAndGetGuard(WorkflowBoundary boundary) {
+        var verifier = authority.boundaryVerifier();
+        if (verifier != null) return verifier.verify(request, boundary);
+        return boundary.checkpoint() ? authority.verifyCheckpointAndGetGuard(request) : authority.verifyAndGetGuard(request);
+    }
+
     public interface Authority {
         /** Explicit active-request host; durable goal hosts keep scheduler-owned continuation. */
         default boolean continueWithinRequest() { return false; }
@@ -60,6 +77,8 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         /** Set only after the normal pending-proposal lifecycle has accepted the caller's confirmation. */
         default boolean resumeConfirmedReceipt() { return false; }
         void verify(BoundedWorkflowRunner.Request request);
+        /** Optional, explicit opt-in. Legacy hosts keep their exact synchronous callback. */
+        default BoundaryVerifier boundaryVerifier() { return null; }
         /** Return only the exact turn guard synchronously checked by this verification, never a cached decision. */
         default OrchestrationTurnGuard verifyAndGetGuard(BoundedWorkflowRunner.Request request) {
             verify(request);

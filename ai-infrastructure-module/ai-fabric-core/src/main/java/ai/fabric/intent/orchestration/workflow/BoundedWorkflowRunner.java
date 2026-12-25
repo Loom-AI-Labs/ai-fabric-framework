@@ -78,6 +78,10 @@ public final class BoundedWorkflowRunner {
     public interface Actions {
         /** Reauthorize actor, scope, release and resource without making model calls. */
         void verifyAuthority(Request request);
+        default void verifyAuthority(Request request, WorkflowBoundary boundary) {
+            if (boundary.checkpoint()) verifyCheckpoint(request);
+            else verifyAuthority(request);
+        }
         /** No provider call, action, reconciliation or completion may rely on this check alone. */
         default void verifyCheckpoint(Request request) { verifyAuthority(request); }
         /** A host doing its own live check immediately before the handler can use a checkpoint here. */
@@ -150,7 +154,7 @@ public final class BoundedWorkflowRunner {
 
     public WorkflowCheckpoint resumeGoal(Request request, WorkflowPolicy policy, Planner planner, Actions actions) {
         if (!policy.goalMode()) throw new IllegalArgumentException("WORKFLOW_GOAL_DISABLED");
-        actions.verifyAuthority(request); prepare(request, policy, true);
+        actions.verifyAuthority(request, WorkflowBoundary.RESUME); prepare(request, policy, true);
         return run(request, policy, planner, actions);
     }
 
@@ -159,7 +163,7 @@ public final class BoundedWorkflowRunner {
     /** Reconcile the original receiver receipt after ordinary confirmation; never dispatch the write again. */
     public WorkflowCheckpoint resumeConfirmed(Request request, WorkflowPolicy policy, Planner planner, Actions actions) {
         if (!policy.enabled()) throw new IllegalArgumentException("WORKFLOW_DISABLED");
-        store.verifyLease(request.workId()); actions.verifyAuthority(request);
+        store.verifyLease(request.workId()); actions.verifyAuthority(request, WorkflowBoundary.CONFIRMATION);
         var checkpoint = store.find(request.workId()).orElseThrow();
         if (!checkpoint.requestFingerprint().equals(request.requestFingerprint())
             || !checkpoint.authorityFingerprint().equals(request.authorityFingerprint())
@@ -181,15 +185,14 @@ public final class BoundedWorkflowRunner {
 
     public WorkflowCheckpoint run(Request request, WorkflowPolicy policy, Planner planner, Actions actions) {
         if (!policy.enabled()) throw new IllegalArgumentException("WORKFLOW_DISABLED");
-        store.verifyLease(request.workId()); actions.verifyAuthority(request);
+        store.verifyLease(request.workId()); actions.verifyAuthority(request, WorkflowBoundary.START);
         WorkflowCheckpoint found = prepare(request, policy, false);
         if (found.state() != State.RUNNING) return found;
         AtomicReference<WorkflowCheckpoint> current = new AtomicReference<>(found);
         WorkflowCheckpoint initial = found;
         WorkflowAllowance allowance = WorkflowModelCallScope.current().orElseGet(() -> new WorkflowAllowance(policy, initial.deadline(), clock, initial.usage(), initial.goal(), (usage, kind) -> {
             store.verifyLease(request.workId());
-            if (kind.localCheckpoint()) actions.verifyCheckpoint(request);
-            else actions.verifyAuthority(request);
+            actions.verifyAuthority(request, kind.boundary);
             WorkflowCheckpoint old = current.get();
             current.set(persist(old, usage, old.steps(), old.state(), old.message(), old.questions(), old.stopCode()));
         }));
@@ -199,16 +202,16 @@ public final class BoundedWorkflowRunner {
                 var steps = new ArrayList<>(current.get().steps());
                 boolean pending = !steps.isEmpty() && (steps.getLast().effect() == Effect.DISPATCHING
                     || steps.getLast().effect() == Effect.OUTCOME_UNKNOWN);
-                if (pending) actions.verifyAuthority(request);
-                else actions.verifyCheckpoint(request);
+                var delegation = current.get().activeDelegation();
+                boolean pendingDelegation = delegation != null
+                    && steps.getLast().operationId().equals(delegation.operationId());
+                actions.verifyAuthority(request, !pending ? WorkflowBoundary.LOOP
+                    : pendingDelegation ? WorkflowBoundary.ASSIGNMENT_PENDING : WorkflowBoundary.RECONCILE);
                 if (policy.goalMode() && (current.get().goal().consecutiveNoProgress() >= policy.goal().maxConsecutiveNoProgress()
                     || current.get().goal().consecutivePlannerFailures() >= policy.goal().maxConsecutivePlannerFailures()))
                     return persist(current.get(), allowance.usage(), current.get().steps(), State.PAUSED, current.get().message(),
                         List.of(), current.get().goal().consecutivePlannerFailures() >= policy.goal().maxConsecutivePlannerFailures()
                             ? "WORKFLOW_PLANNER_UNAVAILABLE" : "WORKFLOW_NO_PROGRESS");
-                var delegation = current.get().activeDelegation();
-                boolean pendingDelegation = delegation != null
-                    && steps.getLast().operationId().equals(delegation.operationId());
                 if (pending && !pendingDelegation) {
                     Step reserved = steps.get(steps.size() - 1);
                     Outcome recovered = actions.reconcile(reserved);
@@ -256,7 +259,7 @@ public final class BoundedWorkflowRunner {
                         finding.detail(), List.of(), finding.code, progress));
                     if (policy.goalMode()) {
                         store.verifyLease(request.workId());
-                        actions.verifyAuthority(request);
+                        actions.verifyAuthority(request, WorkflowBoundary.PLANNING_FAILURE);
                     }
                     if (policy.goalMode() && "WORKFLOW_CALL_ERROR".equals(finding.code)) {
                         if (finding.providerOutcome != null && "ADMISSION_DENIED".equals(finding.providerOutcome.transportClassification()))
@@ -276,8 +279,15 @@ public final class BoundedWorkflowRunner {
                     continue;
                 }
                 allowance.verify(); store.verifyLease(request.workId());
-                if (decision.type() == DecisionType.ACTION) actions.verifyCheckpoint(request);
-                else actions.verifyAuthority(request);
+                actions.verifyAuthority(request, switch (decision.type()) {
+                    case ACTION -> WorkflowBoundary.ACTION_PLAN;
+                    case DELEGATE -> WorkflowBoundary.DELEGATE;
+                    case READ_HISTORY -> WorkflowBoundary.HISTORY;
+                    case DESCRIBE_ACTIONS -> WorkflowBoundary.DESCRIBE;
+                    case COMPLETE -> WorkflowBoundary.COMPLETION;
+                    case HAND_BACK -> WorkflowBoundary.HAND_BACK;
+                    default -> WorkflowBoundary.DECISION;
+                });
                 if (decision.type() == DecisionType.HAND_BACK && (!actions.managed() || delegation == null))
                     throw new SecurityException("WORKFLOW_HAND_BACK_DENIED");
                 if (decision.type() == DecisionType.READ_HISTORY) {

@@ -246,6 +246,35 @@ class BoundedWorkflowRunnerTest {
         }
     }
 
+    @Test void hostCanObserveEachAdmissionWithoutChangingNestedAccounting() {
+        var seen = new java.util.ArrayList<WorkflowBoundary>();
+        var execution = new WorkflowExecution(request(false), policy(2), store, new WorkflowExecution.Authority() {
+            public void verify(Request request) { throw new AssertionError("Missing reason"); }
+            public WorkflowExecution.BoundaryVerifier boundaryVerifier() {
+                return (request, reason) -> {
+                    seen.add(reason);
+                    if (reason == WorkflowBoundary.WRITE) throw new SecurityException("revoked");
+                    return null;
+                };
+            }
+            public String fingerprint(Map<String, Object> values) { return "fingerprint"; }
+            public Outcome reconcile(Step step) { return actions.reconcile(step); }
+            public Map<String, Object> observation(ai.fabric.intent.action.AIActionMetaData metadata,
+                ai.fabric.intent.action.ActionContext context, ai.fabric.intent.action.invocation.GovernedActionInvocationOutcome outcome) { return Map.of(); }
+        });
+        try (var scope = execution.openModelScope(clock); var nested = execution.openModelScope(clock)) {
+            WorkflowModelCallScope.beforeModelCall();
+            var allowance = WorkflowModelCallScope.current().orElseThrow();
+            allowance.action(false);
+            allowance.correction();
+            assertThatThrownBy(() -> allowance.action(true)).hasMessage("revoked");
+            assertThat(allowance.usage()).isEqualTo(new WorkflowAllowance.Usage(1, 0, 1, 1));
+        }
+        assertThat(seen).containsExactly(WorkflowBoundary.SCOPE_OPEN, WorkflowBoundary.MODEL,
+            WorkflowBoundary.READ_ACCOUNTING, WorkflowBoundary.CORRECTION, WorkflowBoundary.WRITE);
+        assertThat(WorkflowModelCallScope.current()).isEmpty();
+    }
+
     @Test void wholeGatewayScopeCountsCallsBeforePlannerAndAfterItsResultWithoutReset() {
         var bounded = new WorkflowPolicy(true, 8, 3, 4, 2, Duration.ofSeconds(120));
         var execution = new WorkflowExecution(request(false), bounded, store, new WorkflowExecution.Authority() {

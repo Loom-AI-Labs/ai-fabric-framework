@@ -79,7 +79,10 @@ public class BoundedWorkflowStep implements PipelineStep {
         var pinnedTargets = new LinkedHashMap<String, ActionTargetRef>();
         var actions = new BoundedWorkflowRunner.Actions() {
             public void verifyAuthority(BoundedWorkflowRunner.Request request) {
-                var verified = authority.verifyAndGetGuard(request);
+                verifyAuthority(request, WorkflowBoundary.ORCHESTRATION);
+            }
+            public void verifyAuthority(BoundedWorkflowRunner.Request request, WorkflowBoundary boundary) {
+                var verified = execution.verifyAndGetGuard(boundary);
                 var current = orchestration.getOrchestrationTurnGuard();
                 if (current != null && current != verified) current.verifyBeforeOrchestration();
             }
@@ -92,7 +95,8 @@ public class BoundedWorkflowStep implements PipelineStep {
                 // The governed invoker runs the same live guard again at the actual handler.
                 var current = orchestration.getOrchestrationTurnGuard();
                 if (current == null) verifyAuthority(request);
-                else if (authority.verifyCheckpointAndGetGuard(request) != current) verifyAuthority(request);
+                else if (execution.verifyAndGetGuard(WorkflowBoundary.DISPATCH_PREPARATION) != current)
+                    verifyAuthority(request, WorkflowBoundary.DISPATCH);
             }
             public boolean isWrite(String name) {
                 var metadata = registry.findMetadata(name).orElseThrow(() -> new IllegalArgumentException("WORKFLOW_ACTION_NOT_REGISTERED"));
@@ -344,7 +348,7 @@ public class BoundedWorkflowStep implements PipelineStep {
                 }
             }
             if (!java.time.Instant.now().isBefore(execution.request().deadline())) break;
-            authority.verify(execution.request());
+            execution.verify(WorkflowBoundary.RESUME);
             result = runner.run(execution.request(), execution.policy(), planner, actions);
         }
         var data = new LinkedHashMap<String, Object>();

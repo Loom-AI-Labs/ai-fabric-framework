@@ -32,8 +32,10 @@ public final class WorkflowAllowance {
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private Usage usage;
     enum Admission {
-        MODEL, WRITE, READ, CORRECTION;
-        boolean localCheckpoint() { return this == READ || this == CORRECTION; }
+        MODEL(WorkflowBoundary.MODEL), WRITE(WorkflowBoundary.WRITE),
+        READ(WorkflowBoundary.READ_ACCOUNTING), CORRECTION(WorkflowBoundary.CORRECTION);
+        final WorkflowBoundary boundary;
+        Admission(WorkflowBoundary boundary) { this.boundary = boundary; }
     }
     private final BiConsumer<Usage, Admission> admissionRecorder;
     private final Usage segmentStart;
