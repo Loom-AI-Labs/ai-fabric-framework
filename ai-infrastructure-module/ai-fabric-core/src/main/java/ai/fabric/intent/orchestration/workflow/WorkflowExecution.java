@@ -72,6 +72,10 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         default boolean resumeGoal() { return false; }
         /** True only while this durable goal has a verified, pending external delegation. */
         default ExternalAssignmentHost externalAssignments() { return null; }
+        default ExternalReview review(WorkflowCheckpoint checkpoint) {
+            var host = externalAssignments();
+            return host == null ? null : host.review(checkpoint);
+        }
         default boolean externalWaitingAllowed() { return false; }
         /** Current verified directive revision/references; never a new authority grant or replacement root input. */
         default Map<String, Object> directiveContext() { return Map.of(); }

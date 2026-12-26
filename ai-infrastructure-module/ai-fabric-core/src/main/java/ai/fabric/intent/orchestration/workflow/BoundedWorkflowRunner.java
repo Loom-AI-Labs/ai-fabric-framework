@@ -100,6 +100,7 @@ public final class BoundedWorkflowRunner {
         default java.util.Optional<WorkflowDelegation> initialDelegation() { return java.util.Optional.empty(); }
         default String requestRevision() { return "0"; }
         default ExternalAssignmentHost externalAssignments() { return null; }
+        default ExternalReview review(WorkflowCheckpoint checkpoint) { return null; }
         default boolean externalWaitingAllowed() { return false; }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
         default void verifyDelegatedAction(WorkflowDelegation delegation, String action, Map<String, Object> parameters) {
@@ -255,14 +256,31 @@ public final class BoundedWorkflowRunner {
                         if (receipt.state() == ExternalAssignmentHost.State.DECISION) {
                             // The observed revision stays in trusted code; the planner only gets bounded evidence.
                             var view = new ArrayList<>(steps);
-                            view.set(view.size() - 1, active.observed(Effect.DISPATCHING, Map.of(
-                                "evidence", receipt.evidence(), "evidenceRefs", receipt.evidenceRefs()), active.code()));
+                            var observation = new java.util.LinkedHashMap<String,Object>();
+                            observation.put("evidence",receipt.evidence());
+                            observation.put("evidenceRefs",receipt.evidenceRefs());
+                            if (receipt.offer() != null) observation.putAll(receipt.offer().view());
+                            view.set(view.size() - 1, active.observed(Effect.DISPATCHING, observation, active.code()));
                             var follow = planner.next(current.get().withSteps(view), allowance);
                             if (follow.type() == DecisionType.NEEDS_INPUT)
                                 return persist(current.get(), allowance.usage(), steps, State.NEEDS_INPUT,
                                     follow.message(), follow.questions(), "WORKFLOW_EXTERNAL_INPUT");
-                            if (follow.type() != DecisionType.STEER || follow.message() == null
+                            ExternalDecision choice = null;
+                            if (receipt.offer() != null) {
+                                try {
+                                    if (follow.type() != DecisionType.STEER || follow.action() != null || follow.message() != null
+                                        || !follow.questions().isEmpty() || !follow.effectReferences().isEmpty()
+                                        || follow.delegation() != null || follow.returnAfterSuccess())
+                                        throw new IllegalArgumentException();
+                                    choice = receipt.offer().select(follow.parameters(),receipt.evidenceRefs());
+                                } catch (IllegalArgumentException invalid) {
+                                    throw new PlanningFinding("WORKFLOW_EXTERNAL_CHOICE_REQUIRED",
+                                        "Use STEER with parameters containing an offered option and observed evidenceRefs. "
+                                        + "Only FOLLOW_UP takes current resultRefs. FINISH takes no instruction.",null,false);
+                                }
+                            } else if (follow.type() != DecisionType.STEER || follow.message() == null
                                 || follow.message().isBlank() || follow.message().length() > 2048
+                                || follow.parameters().containsKey("option")
                                 || follow.effectReferences().isEmpty()
                                 || new java.util.HashSet<>(follow.effectReferences()).size() != follow.effectReferences().size()
                                 || !receipt.evidenceRefs().containsAll(follow.effectReferences()))
@@ -271,7 +289,8 @@ public final class BoundedWorkflowRunner {
                             allowance.action(true);
                             store.verifyLease(request.workId());
                             actions.verifyDispatch(request);
-                            receipt = host.steer(delegation, receipt, follow.message(), follow.effectReferences());
+                            receipt = choice == null ? host.steer(delegation, receipt, follow.message(), follow.effectReferences())
+                                : host.steer(delegation, receipt, choice);
                             if (!active.operationId().equals(receipt.assignmentId()))
                                 throw new SecurityException("WORKFLOW_EXTERNAL_RECEIPT_MISMATCH");
                         }
@@ -379,11 +398,16 @@ public final class BoundedWorkflowRunner {
                         return persist(current.get(), allowance.usage(), steps, State.STOPPED, null, List.of(), "WORKFLOW_EXTERNAL_WAIT_DENIED");
                     return persist(current.get(), allowance.usage(), steps, State.WAITING_EXTERNAL, null, List.of(), null);
                 }
+                ExternalReview index = null;
                 if (decision.type() == DecisionType.COMPLETE) {
                     var finding = actions.managed() && delegation == null
                         ? WorkflowAssignments.review(current.get(), decision, actions.requestRevision()) : null;
                     if (finding == null) finding = delegation == null ? actions.validateCompletion(current.get())
                         : actions.validateDelegatedCompletion(actions.managed() ? WorkflowAssignments.child(current.get()) : current.get(), delegation.task());
+                    index = finding == null && delegation == null ? actions.review(current.get()) : null;
+                    if (index != null && !index.accepts(decision.parameters().get("review")))
+                        finding = new CompletionFinding("WORKFLOW_MANAGER_REVIEW_REQUIRED",
+                            "Set parameters.review to {outcome:completed, results:[...]}. Decide every latest reviewed candidate exactly once.");
                     if (finding != null) {
                         current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING,
                             finding.detail(), List.of(), finding.code(), current.get().goal() == null ? null
@@ -438,6 +462,13 @@ public final class BoundedWorkflowRunner {
                         case UNSUPPORTED -> State.UNSUPPORTED;
                         default -> throw new IllegalStateException();
                     };
+                    if (state == State.COMPLETE && index != null) {
+                        // The final manager selection and answer must survive the same checkpoint CAS.
+                        var last = steps.getLast();
+                        var data = new java.util.LinkedHashMap<>(last.observation());
+                        data.put("managerReview",decision.parameters().get("review"));
+                        steps.set(steps.size()-1,last.observed(last.effect(),data,last.code()));
+                    }
                     if (state == State.COMPLETE && actions.managed())
                         WorkflowAssignments.nominate(steps, decision, actions.requestRevision());
                     return persist(current.get(), allowance.usage(), steps, state, decision.message(), decision.questions(), null);

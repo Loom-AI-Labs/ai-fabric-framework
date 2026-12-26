@@ -10,7 +10,7 @@ import lombok.Data;
 public class ConversationalAutonomyProperties {
     private boolean enabled;
     private boolean defaultEnabled = true;
-    @Min(5) @Max(300) private int maxElapsedSeconds = 120;
+    @Min(5) @Max(600) private int maxElapsedSeconds = 120;
     @Min(5) @Max(120) private int segmentSeconds = 30;
     @Min(1) @Max(64) private int maxActionsPerSegment = 8;
     @Min(0) @Max(64) private int maxWritesPerSegment = 3;

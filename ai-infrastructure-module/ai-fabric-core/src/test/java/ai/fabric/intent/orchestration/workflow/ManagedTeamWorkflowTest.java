@@ -123,6 +123,44 @@ class ManagedTeamWorkflowTest {
     }
 
 
+    @Test void typedSteerUsesSameAssignmentThenRequiresAnExplicitManagerReview() {
+        var candidate = new ExternalReview.Candidate("r",1,"Unconfirmed",List.of());
+        var team = new RemoteTeam() {
+            public ExternalReview review(WorkflowCheckpoint checkpoint) {
+                return new ExternalReview(List.of(candidate));
+            }
+        };
+        var durable = new BoundedWorkflowRunnerTest.Store() {
+            public boolean acceptsExternalAssignments() { return true; }
+        };
+        var manager = new BoundedWorkflowRunner(durable,clock);
+        String assigned = "work:step:2";
+        var options = new ExternalDecision.Offer(List.of(ExternalDecision.Option.FINISH),
+            List.of(new ExternalDecision.ResultRef("r",1)));
+        var offered = new ExternalAssignmentHost.Receipt(assigned,2,ExternalAssignmentHost.State.DECISION,
+            "Follow up again",List.of("e"),options);
+        var waiting = new ExternalAssignmentHost.Receipt(assigned,2,ExternalAssignmentHost.State.PENDING,"",List.of());
+        var completed = new ExternalAssignmentHost.Receipt(assigned,3,ExternalAssignmentHost.State.COMPLETED,"ready",List.of("e"));
+        when(team.port.eligible(team.remote)).thenReturn(true);
+        when(team.port.advance(any())).thenReturn(offered,completed);
+        var choice = new ExternalDecision(ExternalDecision.Option.FINISH,List.of("e"),null,List.of());
+        when(team.port.steer(any(),eq(offered),eq(choice))).thenReturn(waiting);
+        var close = new Decision(DecisionType.STEER,null,choice.parameters(),null,null);
+        var parked = manager.run(request,goal,script(done("internal"),policy(),close),team);
+        assertThat(parked.state()).isEqualTo(State.WAITING_EXTERNAL);
+        verify(team.port).steer(any(),eq(offered),eq(choice));
+        verify(team.port,never()).steer(any(),any(),anyString(),anyList());
+        durable.checkpoint = parked.requestExternalWake();
+        var result = Map.of("outcome","completed","results",List.of(Map.of("ref","r","revision",1,
+            "decision","inconclusive","reason","No comparison available")));
+        var reviewed = new Decision(DecisionType.COMPLETE,null,Map.of("review",result),"answer",null);
+        var last = manager.run(request,goal,script(done("incomplete"),reviewed),team);
+        assertThat(last.state()).isEqualTo(State.COMPLETE);
+        assertThat(last.message()).isEqualTo("answer");
+        assertThat(last.steps().getLast().observation()).containsEntry("managerReview",result);
+        assertThat(last.usage().writes()).isEqualTo(2);
+    }
+
     Decision write() { return new Decision(DecisionType.ACTION, "write", Map.of("value", 31), null, null, null, true, null); }
     Decision done(String message, String... ids) {
         return new Decision(DecisionType.COMPLETE, null, null, message, null, null, false, Arrays.asList(ids));
