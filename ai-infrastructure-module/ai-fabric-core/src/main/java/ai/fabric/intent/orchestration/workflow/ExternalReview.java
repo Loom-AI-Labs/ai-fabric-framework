@@ -4,6 +4,7 @@ import java.util.*;
 
 /** Manager-facing handles only. The host retains original event bytes, receipts and ownership. */
 public record ExternalReview(List<Candidate> candidates) {
+    public static final int MAX_RESULTS = 12;
     public record Candidate(String ref, int revision, String summary, List<String> contraryRefs) {
         public Candidate {
             new ExternalDecision.ResultRef(ref,revision);
@@ -16,7 +17,7 @@ public record ExternalReview(List<Candidate> candidates) {
     }
     public ExternalReview {
         candidates = List.copyOf(candidates);
-        if (candidates.size() > 12 || candidates.stream().map(Candidate::ref).distinct().count() != candidates.size())
+        if (candidates.size() > MAX_RESULTS || candidates.stream().map(Candidate::ref).distinct().count() != candidates.size())
             throw new IllegalArgumentException("WORKFLOW_REVIEW_INDEX");
     }
 

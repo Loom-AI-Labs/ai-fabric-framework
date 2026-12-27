@@ -9,9 +9,17 @@ public record ConversationTeam(String definitionHash, String managerInstructions
     public ConversationTeam(String definitionHash, String managerInstructions, List<Member> members) {
         this(definitionHash, managerInstructions, members, WorkflowTeamPolicy.disabled());
     }
-    public record Member(WorkflowDelegationProfile profile, String purpose) {
+    public static final int MAX_MANAGER_GUIDANCE = 4000;
+
+    public record Member(WorkflowDelegationProfile profile, String purpose, String managerGuidance) {
+        public Member(WorkflowDelegationProfile profile, String purpose) {
+            this(profile, purpose, null);
+        }
         public Member {
             Objects.requireNonNull(profile);
+            if (managerGuidance != null && (!profile.external() || managerGuidance.isBlank()
+                || managerGuidance.length() > MAX_MANAGER_GUIDANCE))
+                throw new IllegalArgumentException("Invalid external specialist manager guidance");
             if (purpose == null || purpose.isBlank() || purpose.length() > 500)
                 throw new IllegalArgumentException("Invalid conversation specialist purpose");
         }

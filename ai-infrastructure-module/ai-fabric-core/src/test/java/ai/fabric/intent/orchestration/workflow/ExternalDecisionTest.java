@@ -12,6 +12,29 @@ class ExternalDecisionTest {
     private final ExternalReview reviewed = new ExternalReview(List.of(
         new ExternalReview.Candidate("r1", 2, "Evidence supplied", List.of("c1"))));
 
+    @Test void discoveryIsExplicitOnlyWhenTheHostOffersItWithCapacity() {
+        var options = List.of(FINISH, FOLLOW_UP);
+        var discover = new HashMap<String,Object>(Map.of("option","FOLLOW_UP","instruction","Investigate the gap",
+            "evidenceRefs",scope,"resultRefs",List.of()));
+        var empty = new ExternalDecision.Offer(options,List.of(),12);
+        assertEquals(discover, empty.select(discover,scope).parameters());
+        assertEquals(true, empty.view().get("discoveryAllowed"));
+        assertThrows(IllegalArgumentException.class, () -> offered.select(discover,scope));
+        assertThrows(IllegalArgumentException.class, () -> new ExternalDecision.Offer(options,List.of(),0));
+        assertThrows(IllegalArgumentException.class, () -> new ExternalDecision.Offer(options,List.of(current),0).select(discover,scope));
+        assertThrows(IllegalArgumentException.class, () -> empty.select(discover,List.of("different")));
+        var many = List.of(current,new ExternalDecision.ResultRef("r2",1),new ExternalDecision.ResultRef("r3",1));
+        assertThrows(IllegalArgumentException.class, () -> new ExternalDecision.Offer(options,many));
+        var expanded = new ExternalDecision.Offer(options,many,9);
+        assertEquals(discover,expanded.select(discover,scope).parameters());
+        discover.remove("resultRefs");
+        assertThrows(IllegalArgumentException.class, () -> expanded.select(discover,scope));
+        discover.put("resultRefs",many.stream().map(ExternalDecision.ResultRef::view).toList());
+        assertThrows(IllegalArgumentException.class, () -> expanded.select(discover,scope));
+        discover.put("resultRefs",List.of(many.getLast().view()));
+        assertEquals(discover,expanded.select(discover,scope).parameters());
+    }
+
     @Test void choicesAreClosedAndGrounded() {
         var input = new HashMap<String,Object>(Map.of("option","FOLLOW_UP","instruction","Verify batching",
             "evidenceRefs",scope,"resultRefs",List.of(current.view())));

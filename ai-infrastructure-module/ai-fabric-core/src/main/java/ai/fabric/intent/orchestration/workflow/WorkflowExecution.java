@@ -79,6 +79,8 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         default boolean externalWaitingAllowed() { return false; }
         /** Current verified directive revision/references; never a new authority grant or replacement root input. */
         default Map<String, Object> directiveContext() { return Map.of(); }
+        /** Published guidance for a directly invoked external profile, never a caller or observation field. */
+        default String externalManagerGuidance() { return null; }
         /** Set only after the normal pending-proposal lifecycle has accepted the caller's confirmation. */
         default boolean resumeConfirmedReceipt() { return false; }
         void verify(BoundedWorkflowRunner.Request request);

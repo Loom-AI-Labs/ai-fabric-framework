@@ -3,7 +3,11 @@ package ai.fabric.intent.orchestration.workflow;
 import java.util.*;
 
 /** Closed manager choices. Run identity, command IDs and revision locks belong to the host. */
-public record ExternalDecision(Option option, List<String> evidenceRefs, String instruction, List<ResultRef> resultRefs) {
+public record ExternalDecision(Option option, List<String> evidenceRefs, String instruction, List<ResultRef> resultRefs,
+                               boolean discovery) {
+    public ExternalDecision(Option option, List<String> evidenceRefs, String instruction, List<ResultRef> resultRefs) {
+        this(option, evidenceRefs, instruction, resultRefs, false);
+    }
     public enum Option { ADVANCE, FOLLOW_UP, FINISH }
 
     public record ResultRef(String ref, int revision) {
@@ -22,19 +26,31 @@ public record ExternalDecision(Option option, List<String> evidenceRefs, String 
         }
     }
 
-    public record Offer(List<Option> options, List<ResultRef> results) {
+    /** Null means revision-only. A discovery allowance comes exclusively from the pinned host. */
+    public record Offer(List<Option> options, List<ResultRef> results, Integer discoverySlots) {
+        public Offer(List<Option> options, List<ResultRef> results) {
+            this(options, results, null);
+        }
         public Offer {
             options = List.copyOf(options);
             results = List.copyOf(results);
-            require(!options.isEmpty() && unique(options) && results.size() <= 2
+            require(discoverySlots == null ? results.size() <= 2 :
+                discoverySlots >= 0 && discoverySlots <= ExternalReview.MAX_RESULTS - results.size());
+            require(!options.isEmpty() && unique(options)
                 && results.stream().map(ResultRef::ref).distinct().count() == results.size()
                 && (options.contains(Option.ADVANCE) || options.contains(Option.FINISH))
-                && (!options.contains(Option.FOLLOW_UP) || !results.isEmpty())
+                && (!options.contains(Option.FOLLOW_UP) || !results.isEmpty() || discoverySlots != null && discoverySlots > 0)
                 && !(options.contains(Option.ADVANCE) && options.contains(Option.FINISH)));
         }
+        public boolean allowsDiscovery() {
+            return discoverySlots != null && discoverySlots > 0 && options.contains(Option.FOLLOW_UP);
+        }
         public Map<String,Object> view() {
-            return Map.of("decisionOptions", options.stream().map(Enum::name).toList(),
-                "results", results.stream().map(ResultRef::view).toList());
+            var view = new LinkedHashMap<String,Object>();
+            view.put("decisionOptions", options.stream().map(Enum::name).toList());
+            view.put("results", results.stream().map(ResultRef::view).toList());
+            if (allowsDiscovery()) view.put("discoveryAllowed", true);
+            return Collections.unmodifiableMap(view);
         }
         public ExternalDecision select(Map<String,?> input, List<String> observed) {
             require(input != null && input.get("option") instanceof String && input.get("evidenceRefs") instanceof List<?>);
@@ -57,7 +73,7 @@ public record ExternalDecision(Option option, List<String> evidenceRefs, String 
             }
             require(option == Option.FINISH || input.get("instruction") instanceof String);
             return new ExternalDecision(option, refs.stream().map(String.class::cast).toList(),
-                (String)input.get("instruction"), selected);
+                (String)input.get("instruction"), selected, option == Option.FOLLOW_UP && selected.isEmpty() && allowsDiscovery());
         }
     }
 
@@ -68,8 +84,8 @@ public record ExternalDecision(Option option, List<String> evidenceRefs, String 
             && evidenceRefs.stream().noneMatch(r -> r.isBlank() || r.length() > 128));
         require(option == Option.FINISH ? instruction == null :
             instruction != null && !instruction.isBlank() && instruction.length() <= 2048);
-        require(option == Option.FOLLOW_UP ? !resultRefs.isEmpty() && resultRefs.size() <= 2 && unique(resultRefs)
-            : resultRefs.isEmpty());
+        require(option == Option.FOLLOW_UP ? discovery == resultRefs.isEmpty() && resultRefs.size() <= 2 && unique(resultRefs)
+            : !discovery && resultRefs.isEmpty());
     }
 
     public Map<String,Object> parameters() {
@@ -77,7 +93,7 @@ public record ExternalDecision(Option option, List<String> evidenceRefs, String 
         map.put("option", option.name());
         map.put("evidenceRefs", evidenceRefs);
         if (instruction != null) map.put("instruction", instruction);
-        if (!resultRefs.isEmpty()) map.put("resultRefs", resultRefs.stream().map(ResultRef::view).toList());
+        if (option == Option.FOLLOW_UP) map.put("resultRefs", resultRefs.stream().map(ResultRef::view).toList());
         return Collections.unmodifiableMap(map);
     }
 
