@@ -128,6 +128,53 @@ class ManagedTeamWorkflowTest {
     }
 
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void specialistRepairsUnavailableAdvanceBeforeOneDiscoveryAndOneManagerAnswer(int added) {
+        var refs = List.of("source");
+        var options = new ExternalDecision.Offer(List.of(ExternalDecision.Option.FOLLOW_UP,
+            ExternalDecision.Option.FINISH), List.of(new ExternalDecision.ResultRef("existing", 1)), 11);
+        var turn = new ExternalSpecialistTurn("policy", "Policies", "Check independent paths", "Check",
+            "Continue", refs, options, now.plusSeconds(30), "steer");
+        var team = new RemoteTeam() {
+            int attempts;
+            public Map<String,Object> planSpecialist(ExternalSpecialistTurn current, WorkflowCheckpoint checkpoint,
+                                                      WorkflowAllowance allowance) {
+                allowance.modelCall();
+                assertThat(current).isEqualTo(turn);
+                if (++attempts == 1) return Map.of("option","ADVANCE","instruction","rejected text","evidenceRefs",refs);
+                assertThat(checkpoint.stopCode()).isEqualTo("WORKFLOW_CHOICE_OPTION");
+                assertThat(current.input(checkpoint).get("correction").toString()).doesNotContain("rejected text");
+                return Map.of("option","FOLLOW_UP","instruction","Independent path","resultRefs",List.of(),"evidenceRefs",refs);
+            }
+        };
+        var durable = new BoundedWorkflowRunnerTest.Store() {
+            public boolean acceptsExternalAssignments() { return true; }
+        };
+        var manager = new BoundedWorkflowRunner(durable, clock);
+        String id = "work:step:2";
+        var offered = new ExternalAssignmentHost.Receipt(id, 2, ExternalAssignmentHost.State.DECISION, "Continue", refs, turn);
+        var pending = new ExternalAssignmentHost.Receipt(id, 2, ExternalAssignmentHost.State.PENDING, "", List.of());
+        var followUp = new ExternalAssignmentHost.FollowUp(ExternalAssignmentHost.FollowUp.Status.EXECUTED, added, 0);
+        var completed = new ExternalAssignmentHost.Receipt(id, 3, ExternalAssignmentHost.State.COMPLETED, "Done", refs, null, followUp);
+        when(team.port.eligible(team.remote)).thenReturn(true);
+        when(team.port.advance(any())).thenReturn(offered, offered, completed);
+        var choice = new ExternalDecision(ExternalDecision.Option.FOLLOW_UP, refs, "Independent path", List.of(), true);
+        when(team.port.steer(any(), eq(offered), eq(choice))).thenReturn(pending);
+        var waiting = manager.run(request, goal, script(done("internal"), policy()), team);
+        assertThat(waiting.state()).isEqualTo(State.WAITING_EXTERNAL);
+        assertThat(team.attempts).isEqualTo(2);
+        assertThat(waiting.usage().corrections()).isOne();
+        durable.checkpoint = waiting.requestExternalWake();
+        var result = manager.run(request, goal, script(done("reviewed")), team);
+        assertThat(result.state()).isEqualTo(State.COMPLETE);
+        assertThat(result.steps().getLast().observation()).containsEntry("workerFollowUp", followUp.view());
+        assertThat(result.usage().modelCalls()).isEqualTo(5);
+        assertThat(result.usage().writes()).isEqualTo(2);
+        verify(team.port).steer(any(), eq(offered), eq(choice));
+        verify(team.port, never()).steer(any(), any(), anyString(), anyList());
+    }
+
     @Test void typedSteerUsesSameAssignmentThenRequiresAnExplicitManagerReview() {
         var candidate = new ExternalReview.Candidate("r",1,"Unconfirmed",List.of());
         var team = new RemoteTeam() {
