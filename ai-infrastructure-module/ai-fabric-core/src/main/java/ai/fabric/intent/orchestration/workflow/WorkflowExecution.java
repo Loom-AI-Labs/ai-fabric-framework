@@ -81,6 +81,8 @@ public record WorkflowExecution(BoundedWorkflowRunner.Request request, WorkflowP
         default Map<String, Object> directiveContext() { return Map.of(); }
         /** Published guidance for a directly invoked external profile, never a caller or observation field. */
         default String externalManagerGuidance() { return null; }
+        /** A direct worker decision from authenticated host state, never from user text. */
+        default ExternalSpecialistTurn directSpecialistTurn() { return null; }
         /** Set only after the normal pending-proposal lifecycle has accepted the caller's confirmation. */
         default boolean resumeConfirmedReceipt() { return false; }
         void verify(BoundedWorkflowRunner.Request request);

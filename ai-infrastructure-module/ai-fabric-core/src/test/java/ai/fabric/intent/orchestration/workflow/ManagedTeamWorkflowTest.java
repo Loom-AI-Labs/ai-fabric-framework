@@ -71,6 +71,11 @@ class ManagedTeamWorkflowTest {
         final ExternalAssignmentHost port = mock(ExternalAssignmentHost.class);
         final WorkflowDelegationProfile remote = WorkflowDelegationProfile.external("policy", "rules", "Policies");
         public ExternalAssignmentHost externalAssignments() { return port; }
+        public Map<String,Object> planSpecialist(ExternalSpecialistTurn turn, WorkflowCheckpoint checkpoint, WorkflowAllowance allowance) {
+            allowance.modelCall();
+            return turn.offer() == null ? Map.of("instruction", "check", "evidenceRefs", turn.evidenceRefs())
+                : Map.of("option","FINISH","evidenceRefs",turn.evidenceRefs());
+        }
         public List<WorkflowDelegationProfile> delegatedProfiles() {
             return List.of(super.delegatedProfiles().getFirst(), remote);
         }
@@ -92,7 +97,8 @@ class ManagedTeamWorkflowTest {
         var manager = new BoundedWorkflowRunner(durable, clock);
         var assigned = "work:step:2";
         var pending = new ExternalAssignmentHost.Receipt(assigned, 1, ExternalAssignmentHost.State.PENDING, "", List.of());
-        var evidence = new ExternalAssignmentHost.Receipt(assigned, 2, ExternalAssignmentHost.State.DECISION, "trace?", List.of("trace"));
+        var evidence = new ExternalAssignmentHost.Receipt(assigned, 2, ExternalAssignmentHost.State.DECISION, "trace?", List.of("trace"),
+            new ExternalSpecialistTurn("policy","Policies",null,"Check","trace?",List.of("trace"),null,request.deadline(),"steer"));
         var sent = new ExternalAssignmentHost.Receipt(assigned, 3, ExternalAssignmentHost.State.PENDING, "", List.of());
         var finished = new ExternalAssignmentHost.Receipt(assigned, 4, ExternalAssignmentHost.State.COMPLETED, "ready", List.of("trace"));
         when(team.port.eligible(team.remote)).thenReturn(true);
@@ -104,8 +110,7 @@ class ManagedTeamWorkflowTest {
         verify(team.port).advance(any());
         durable.checkpoint = first.requestExternalWake();
         assertThatThrownBy(durable.checkpoint::requestExternalWake).isInstanceOf(IllegalStateException.class);
-        var steer = new Decision(DecisionType.STEER, null, null, "check", null, null, false, List.of("trace"));
-        var second = manager.run(request, goal, script(steer), team);
+        var second = manager.run(request, goal, script(), team);
         assertThat(second.state()).isEqualTo(State.WAITING_EXTERNAL);
         verify(team.port).steer(any(), eq(evidence), eq("check"), eq(List.of("trace")));
         durable.checkpoint = second.requestExternalWake();
@@ -138,15 +143,15 @@ class ManagedTeamWorkflowTest {
         var options = new ExternalDecision.Offer(List.of(ExternalDecision.Option.FINISH),
             List.of(new ExternalDecision.ResultRef("r",1)));
         var offered = new ExternalAssignmentHost.Receipt(assigned,2,ExternalAssignmentHost.State.DECISION,
-            "Follow up again",List.of("e"),options);
+            "Follow up again",List.of("e"),new ExternalSpecialistTurn("policy","Policies",null,"Check",
+                "Follow up again",List.of("e"),options,request.deadline(),"steer"));
         var waiting = new ExternalAssignmentHost.Receipt(assigned,2,ExternalAssignmentHost.State.PENDING,"",List.of());
         var completed = new ExternalAssignmentHost.Receipt(assigned,3,ExternalAssignmentHost.State.COMPLETED,"ready",List.of("e"));
         when(team.port.eligible(team.remote)).thenReturn(true);
         when(team.port.advance(any())).thenReturn(offered,completed);
         var choice = new ExternalDecision(ExternalDecision.Option.FINISH,List.of("e"),null,List.of());
         when(team.port.steer(any(),eq(offered),eq(choice))).thenReturn(waiting);
-        var close = new Decision(DecisionType.STEER,null,choice.parameters(),null,null);
-        var parked = manager.run(request,goal,script(done("internal"),policy(),close),team);
+        var parked = manager.run(request,goal,script(done("internal"),policy()),team);
         assertThat(parked.state()).isEqualTo(State.WAITING_EXTERNAL);
         verify(team.port).steer(any(),eq(offered),eq(choice));
         verify(team.port,never()).steer(any(),any(),anyString(),anyList());

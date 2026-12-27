@@ -28,13 +28,22 @@ public final class WorkflowAssignments {
 
     static void finish(List<Step> steps, WorkflowGoalProgress.Delegation assignment,
                        DecisionType type, String message, List<String> questions) {
+        finish(steps, assignment, type, message, questions, null);
+    }
+
+    static void finish(List<Step> steps, WorkflowGoalProgress.Delegation assignment,
+                       DecisionType type, String message, List<String> questions, ExternalAssignmentHost.FollowUp followUp) {
         for (int i = steps.size() - 1; i >= 0; --i) {
             Step step = steps.get(i);
             if (!step.operationId().equals(assignment.operationId())) continue;
             if (step.effect() != Effect.DISPATCHING || !step.action().equals("profile:" + assignment.task().profileId()))
                 throw new SecurityException("WORKFLOW_ASSIGNMENT_MISMATCH");
-            steps.set(i, step.observed(Effect.EXECUTED, Map.of("state", type.name(),
-                "message", message == null ? "" : message, "questions", questions), "WORKFLOW_ASSIGNMENT"));
+            var evidence = new LinkedHashMap<String,Object>();
+            evidence.put("state", type.name());
+            evidence.put("message", message == null ? "" : message);
+            evidence.put("questions", questions);
+            if (followUp != null) evidence.put("workerFollowUp", followUp.view());
+            steps.set(i, step.observed(Effect.EXECUTED, evidence, "WORKFLOW_ASSIGNMENT"));
             return;
         }
         throw new SecurityException("WORKFLOW_ASSIGNMENT_NOT_FOUND");

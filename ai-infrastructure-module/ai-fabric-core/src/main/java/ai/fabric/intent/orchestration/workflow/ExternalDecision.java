@@ -2,13 +2,19 @@ package ai.fabric.intent.orchestration.workflow;
 
 import java.util.*;
 
-/** Closed manager choices. Run identity, command IDs and revision locks belong to the host. */
+/** Closed specialist choices. Run identity, command IDs and revision locks belong to the host. */
 public record ExternalDecision(Option option, List<String> evidenceRefs, String instruction, List<ResultRef> resultRefs,
                                boolean discovery) {
     public ExternalDecision(Option option, List<String> evidenceRefs, String instruction, List<ResultRef> resultRefs) {
         this(option, evidenceRefs, instruction, resultRefs, false);
     }
     public enum Option { ADVANCE, FOLLOW_UP, FINISH }
+    /** Only static contract guidance is safe to return to a model or journal. */
+    public static final class Invalid extends IllegalArgumentException {
+        private final String field;
+        Invalid(String field, String repair) { super(repair); this.field = field; }
+        public String field() { return field; }
+    }
 
     public record ResultRef(String ref, int revision) {
         public ResultRef {
@@ -53,25 +59,37 @@ public record ExternalDecision(Option option, List<String> evidenceRefs, String 
             return Collections.unmodifiableMap(view);
         }
         public ExternalDecision select(Map<String,?> input, List<String> observed) {
-            require(input != null && input.get("option") instanceof String && input.get("evidenceRefs") instanceof List<?>);
-            var option = Option.valueOf((String)input.get("option"));
-            require(options.contains(option));
+            if (input == null || !(input.get("option") instanceof String label))
+                throw new Invalid("OPTION","Return the choice directly with option, not a wrapped command.");
+            var option = options.stream().filter(o -> o.name().equals(label)).findFirst()
+                .orElseThrow(() -> new Invalid("OPTION","Choose only a currently offered option: " + options));
             var fields = switch (option) {
                 case FINISH -> Set.of("option","evidenceRefs");
                 case ADVANCE -> Set.of("option","evidenceRefs","instruction");
                 case FOLLOW_UP -> Set.of("option","evidenceRefs","instruction","resultRefs");
             };
-            require(input.keySet().equals(fields));
-            var refs = (List<?>)input.get("evidenceRefs");
-            require(refs.stream().allMatch(r -> r instanceof String s && !s.isBlank() && s.length() <= 128)
-                && observed.containsAll(refs));
+            if (!fields.containsAll(input.keySet()))
+                throw new Invalid("FIELDS","For " + option + " supply only " + fields + ".");
+            if (!(input.get("evidenceRefs") instanceof List<?> refs) || refs.isEmpty() || refs.size() > 32
+                || !unique(refs) || refs.stream().anyMatch(r -> !(r instanceof String s) || s.isBlank() || s.length() > 128)
+                || !observed.containsAll(refs))
+                throw new Invalid("EVIDENCE","Use 1 to 32 distinct current evidenceRefs, not result identifiers.");
             List<ResultRef> selected = List.of();
             if (option == Option.FOLLOW_UP) {
-                require(input.get("resultRefs") instanceof List<?>);
-                selected = ((List<?>)input.get("resultRefs")).stream().map(ResultRef::parse).toList();
-                require(results.containsAll(selected));
+                if (!(input.get("resultRefs") instanceof List<?> targets) || targets.size() > 2
+                    || targets.isEmpty() && !allowsDiscovery())
+                    throw new Invalid("TARGETS","Provide one or two current resultRefs for recheck."
+                        + (allowsDiscovery() ? " Use an explicit empty array for same-topic discovery." : ""));
+                try { selected = targets.stream().map(ResultRef::parse).toList(); }
+                catch (IllegalArgumentException malformed) {
+                    throw new Invalid("REVISION","Each resultRef must contain just ref and its integer revision.");
+                }
+                if (!unique(selected) || !results.containsAll(selected))
+                    throw new Invalid("REVISION","Use distinct current ref/revision pairs from results.");
             }
-            require(option == Option.FINISH || input.get("instruction") instanceof String);
+            if (option != Option.FINISH && (!(input.get("instruction") instanceof String text)
+                || text.isBlank() || text.length() > 2048))
+                throw new Invalid("INSTRUCTION","Provide a nonblank instruction of at most 2048 characters.");
             return new ExternalDecision(option, refs.stream().map(String.class::cast).toList(),
                 (String)input.get("instruction"), selected, option == Option.FOLLOW_UP && selected.isEmpty() && allowsDiscovery());
         }

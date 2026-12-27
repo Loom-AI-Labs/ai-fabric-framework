@@ -37,6 +37,11 @@ public final class WorkflowTeamView {
                 }
             }
             view = work.withSteps(approved);
+            // Keep verified delivery facts outside the potentially truncated evidence window.
+            var outcomes = approved.stream().filter(step -> step.assignment() && step.observation().containsKey("workerFollowUp"))
+                .map(step -> Map.of("specialist", step.action().substring("profile:".length()),
+                    "assignmentState",step.observation().get("state"),"workerFollowUp",step.observation().get("workerFollowUp"))).toList();
+            if (!outcomes.isEmpty()) input.put("externalOutcomes", outcomes);
             input.put("actions", List.of());
             input.put("committedOperationIds", WorkflowAssignments.effects(work, authority.requestRevision()));
         } else {

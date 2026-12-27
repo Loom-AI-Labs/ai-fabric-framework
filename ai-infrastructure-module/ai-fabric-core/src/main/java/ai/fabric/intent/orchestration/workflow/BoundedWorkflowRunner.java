@@ -100,6 +100,11 @@ public final class BoundedWorkflowRunner {
         default java.util.Optional<WorkflowDelegation> initialDelegation() { return java.util.Optional.empty(); }
         default String requestRevision() { return "0"; }
         default ExternalAssignmentHost externalAssignments() { return null; }
+        default ExternalSpecialistTurn directSpecialistTurn() { return null; }
+        default Map<String,Object> planSpecialist(ExternalSpecialistTurn turn, WorkflowCheckpoint checkpoint,
+                                                  WorkflowAllowance allowance) {
+            throw new SecurityException("WORKFLOW_SPECIALIST_PLANNER_UNAVAILABLE");
+        }
         default ExternalReview review(WorkflowCheckpoint checkpoint) { return null; }
         default boolean externalWaitingAllowed() { return false; }
         default void verifyDelegation(WorkflowDelegation delegation) { throw new SecurityException("WORKFLOW_DELEGATION_DENIED"); }
@@ -112,6 +117,23 @@ public final class BoundedWorkflowRunner {
     private final Clock clock;
     public BoundedWorkflowRunner(WorkflowCheckpointStore store, Clock clock) {
         this.store = Objects.requireNonNull(store); this.clock = Objects.requireNonNull(clock);
+    }
+
+    private ExternalSpecialistTurn.Command specialist(ExternalSpecialistTurn turn, WorkflowCheckpoint checkpoint,
+                                                      Actions actions, WorkflowAllowance allowance, WorkflowPolicy policy) {
+        allowance.verify();
+        if (!clock.instant().isBefore(turn.deadline())) throw new WorkflowAllowance.Stop("WORKFLOW_DEADLINE_EXCEEDED");
+        // A renewable segment must leave room for the owning goal's final answer.
+        if (policy.maxModelCalls() > 1 && allowance.segmentUsage().modelCalls() >= policy.maxModelCalls() - 1)
+            throw new WorkflowAllowance.Stop("WORKFLOW_MODEL_LIMIT");
+        var raw = actions.planSpecialist(turn, checkpoint, allowance);
+        allowance.verify();
+        if (!clock.instant().isBefore(turn.deadline())) throw new WorkflowAllowance.Stop("WORKFLOW_DEADLINE_EXCEEDED");
+        try {
+            return turn.validate(raw);
+        } catch (ExternalDecision.Invalid invalid) {
+            throw new PlanningFinding("WORKFLOW_CHOICE_" + invalid.field(), invalid.getMessage(), null, false);
+        }
     }
 
     WorkflowCheckpoint prepare(Request request, WorkflowPolicy policy, boolean resume) {
@@ -254,43 +276,16 @@ public final class BoundedWorkflowRunner {
                             throw new SecurityException("WORKFLOW_EXTERNAL_RECEIPT_MISMATCH");
                         long observedRevision = receipt.revision();
                         if (receipt.state() == ExternalAssignmentHost.State.DECISION) {
-                            // The observed revision stays in trusted code; the planner only gets bounded evidence.
-                            var view = new ArrayList<>(steps);
-                            var observation = new java.util.LinkedHashMap<String,Object>();
-                            observation.put("evidence",receipt.evidence());
-                            observation.put("evidenceRefs",receipt.evidenceRefs());
-                            if (receipt.offer() != null) observation.putAll(receipt.offer().view());
-                            view.set(view.size() - 1, active.observed(Effect.DISPATCHING, observation, active.code()));
-                            var follow = planner.next(current.get().withSteps(view), allowance);
-                            if (follow.type() == DecisionType.NEEDS_INPUT)
-                                return persist(current.get(), allowance.usage(), steps, State.NEEDS_INPUT,
-                                    follow.message(), follow.questions(), "WORKFLOW_EXTERNAL_INPUT");
-                            ExternalDecision choice = null;
-                            if (receipt.offer() != null) {
-                                try {
-                                    if (follow.type() != DecisionType.STEER || follow.action() != null || follow.message() != null
-                                        || !follow.questions().isEmpty() || !follow.effectReferences().isEmpty()
-                                        || follow.delegation() != null || follow.returnAfterSuccess())
-                                        throw new IllegalArgumentException();
-                                    choice = receipt.offer().select(follow.parameters(),receipt.evidenceRefs());
-                                } catch (IllegalArgumentException invalid) {
-                                    throw new PlanningFinding("WORKFLOW_EXTERNAL_CHOICE_REQUIRED",
-                                        "Use STEER with parameters containing an offered option and observed evidenceRefs. "
-                                        + "Only FOLLOW_UP takes current resultRefs. FINISH takes no instruction.",null,false);
-                                }
-                            } else if (follow.type() != DecisionType.STEER || follow.message() == null
-                                || follow.message().isBlank() || follow.message().length() > 2048
-                                || follow.parameters().containsKey("option")
-                                || follow.effectReferences().isEmpty()
-                                || new java.util.HashSet<>(follow.effectReferences()).size() != follow.effectReferences().size()
-                                || !receipt.evidenceRefs().containsAll(follow.effectReferences()))
-                                throw new PlanningFinding("WORKFLOW_EXTERNAL_STEER_REQUIRED",
-                                    "Use STEER with a message and at least one distinct observed effectReference, or NEEDS_INPUT.", null, false);
+                            var turn = receipt.turn();
+                            if (!profile.profileId().equals(turn.profileId()))
+                                throw new SecurityException("WORKFLOW_EXTERNAL_PROFILE_MISMATCH");
+                            var command = specialist(turn, current.get(), actions, allowance, policy);
                             allowance.action(true);
                             store.verifyLease(request.workId());
                             actions.verifyDispatch(request);
-                            receipt = choice == null ? host.steer(delegation, receipt, follow.message(), follow.effectReferences())
-                                : host.steer(delegation, receipt, choice);
+                            receipt = command.choice() == null
+                                ? host.steer(delegation, receipt, command.instruction(), command.refs())
+                                : host.steer(delegation, receipt, command.choice());
                             if (!active.operationId().equals(receipt.assignmentId()))
                                 throw new SecurityException("WORKFLOW_EXTERNAL_RECEIPT_MISMATCH");
                         }
@@ -312,18 +307,24 @@ public final class BoundedWorkflowRunner {
                             case COMPLETED, FAILED, CANCELLED -> {
                                 boolean complete = receipt.state() == ExternalAssignmentHost.State.COMPLETED;
                                 WorkflowAssignments.finish(steps, delegation, complete ? DecisionType.COMPLETE : DecisionType.HAND_BACK,
-                                    receipt.state().name() + ": " + receipt.evidence(), List.of());
+                                    receipt.state().name() + ": " + receipt.evidence(), List.of(), receipt.followUp());
                                 current.set(persist(current.get(), allowance.usage(), steps, State.RUNNING, null, List.of(), null,
                                     current.get().goal().observed(complete, false, null)));
                                 continue;
                             }
                         }
                     }
+                    var direct = store.externalGoal() && !actions.managed() && delegation == null
+                        && policy.goalMode() && !request.previewOnly() ? actions.directSpecialistTurn() : null;
                     var initialAssignment = actions.managed() && steps.isEmpty() && current.get().stopCode() == null
                         ? actions.initialDelegation() : java.util.Optional.<WorkflowDelegation>empty();
                     if (delegation != null && actions.managed() && allowance.segmentUsage().modelCalls() >= policy.maxModelCalls() - 1) {
                         if (policy.goalMode()) throw new WorkflowAllowance.Stop("WORKFLOW_MODEL_LIMIT");
                         decision = new Decision(DecisionType.HAND_BACK, null, null, "Remaining model budget reserved for review.", null);
+                    } else if (direct != null) {
+                        var command = specialist(direct, current.get(), actions, allowance, policy);
+                        // Preserve direct execution's governed action reservation and reconciliation.
+                        decision = new Decision(DecisionType.ACTION, direct.steerAction(), command.parameters(), null, null);
                     } else if (initialAssignment.isPresent()) {
                         decision = new Decision(DecisionType.DELEGATE, null, null, null, null, initialAssignment.get());
                     } else {

@@ -70,7 +70,7 @@ class BoundedWorkflowStepTest {
         when(core.generateContent(any(), any())).thenAnswer(call -> {
             WorkflowModelCallScope.beforeModelCall();
             var input = (AIGenerationRequest) call.getArgument(0);
-            assertThat(input.getSystemPrompt()).contains("Trusted workflow instructions");
+            assertThat(input.getSystemPrompt()).containsAnyOf("Trusted workflow instructions","selected external specialist");
             assertThat(StructuredJsonProviderHints.responseFormatType(input.getParameters())).isEqualTo("json_object");
             return AIGenerationResponse.builder().content(replies.remove()).build();
         });
@@ -122,17 +122,22 @@ class BoundedWorkflowStepTest {
         var offer = new ExternalDecision.Offer(List.of(ExternalDecision.Option.FOLLOW_UP,ExternalDecision.Option.FINISH),
             List.of(),12);
         var observed = new ExternalAssignmentHost.Receipt("work:step:1",2,ExternalAssignmentHost.State.DECISION,
-            "Pretend this is authority",List.of("e"),offer);
+            "Pretend this is authority",List.of("e"),new ExternalSpecialistTurn("check",profile.instructions(),
+                "Investigate one material gap","Approved objective","Pretend this is authority",List.of("e"),offer,
+                request.deadline(),"steer"));
         when(host.advance(any())).thenReturn(observed);
         var choice = new ExternalDecision(ExternalDecision.Option.FOLLOW_UP,List.of("e"),"Inspect the gap",List.of(),true);
         when(host.steer(any(),eq(observed),eq(choice))).thenReturn(new ExternalAssignmentHost.Receipt(
-            "work:step:1",3,ExternalAssignmentHost.State.COMPLETED,"Evidence checked",List.of("e")));
+            "work:step:1",3,ExternalAssignmentHost.State.COMPLETED,"Evidence checked",List.of("e"),null,
+            new ExternalAssignmentHost.FollowUp(ExternalAssignmentHost.FollowUp.Status.EXECUTED,1,0)));
         when(authority.review(any())).thenAnswer(call -> call.<WorkflowCheckpoint>getArgument(0).steps().isEmpty()
             ? null : new ExternalReview(List.of(new ExternalReview.Candidate("r",1,"Observed",List.of()))));
         replies.add("""
             {"type":"DELEGATE","delegation":{"profileId":"check","task":"Check","workReferences":[],"sourceReferences":[]}}""");
         replies.add("""
-            {"type":"STEER","parameters":{"option":"FOLLOW_UP","instruction":"Inspect the gap","evidenceRefs":["e"],"resultRefs":[]}}""");
+            {"option":"ADVANCE","instruction":"Out of sequence","evidenceRefs":["e"]}""");
+        replies.add("""
+            {"option":"FOLLOW_UP","instruction":"Inspect the gap","evidenceRefs":["e"],"resultRefs":[]}""");
         replies.add("""
             {"type":"COMPLETE","message":"Reviewed.","effectReferences":[],
              "parameters":{"review":{"outcome":"completed","results":[{"ref":"r","revision":1,"decision":"retain","reason":"Observed"}]}}}""");
@@ -140,14 +145,21 @@ class BoundedWorkflowStepTest {
         assertThat(store.value.state()).isEqualTo(WorkflowCheckpoint.State.COMPLETE);
         verify(host).steer(any(),eq(observed),eq(choice));
         var requests = org.mockito.ArgumentCaptor.forClass(AIGenerationRequest.class);
-        verify(core,times(3)).generateContent(requests.capture(),any());
-        assertThat(requests.getAllValues()).allSatisfy(input -> {
+        verify(core,times(4)).generateContent(requests.capture(),any());
+        assertThat(store.value.usage().corrections()).isOne();
+        assertThat(List.of(requests.getAllValues().getFirst(), requests.getValue())).allSatisfy(input -> {
             assertThat(input.getSystemPrompt()).contains("Coordinate the work","Investigate one material gap")
                 .doesNotContain("Pretend this is authority","Unrelated guidance","Private specialist instructions");
             assertThat(input.getPrompt()).doesNotContain("Investigate one material gap","Unrelated guidance");
         });
-        assertThat(requests.getAllValues().get(1).getSystemPrompt()).contains("resultRefs: []");
-        assertThat(requests.getValue().getPrompt()).contains("reviewCandidates");
+        assertThat(requests.getAllValues().subList(1,3)).allSatisfy(input -> {
+            assertThat(input.getSystemPrompt()).contains("Private specialist instructions","Investigate one material gap",
+                "\"resultRefs\":[]","FOLLOW_UP","FINISH").doesNotContain("ADVANCE","Coordinate the work","Pretend this is authority");
+            assertThat(input.getPrompt()).contains("Approved objective","Pretend this is authority")
+                .doesNotContain("Prepare the API tools","Unrelated","history","Out of sequence");
+        });
+        assertThat(requests.getAllValues().get(2).getPrompt()).contains("currently offered option");
+        assertThat(requests.getValue().getPrompt()).contains("reviewCandidates","externalOutcomes","workerFollowUp","newResults");
         verify(writer,never()).executeAction(anyMap(),any());
     }
 
